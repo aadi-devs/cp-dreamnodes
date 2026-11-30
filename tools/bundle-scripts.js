@@ -13,6 +13,7 @@ module.exports = {
   wgHubSetup: ${JSON.stringify(read('wg-hub-setup.sh'))},
   wgNodeSetup: ${JSON.stringify(read('wg-node-setup.sh'))},
   wgApply: ${JSON.stringify(read('wg-apply.sh'))},
+  wgScan: ${JSON.stringify(read('wg-scan.sh'))},
 };
 `;
 fs.writeFileSync(path.join(root, 'lib', 'scripts.generated.js'), out);

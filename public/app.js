@@ -129,6 +129,7 @@
     const [, view, id] = hash.split('/');
     closeStream();
     clearInterval(historyTimer);
+    if (typeof stopConsoles === 'function') stopConsoles();
     $$('.view').forEach((v) => (v.hidden = true));
     window.scrollTo(0, 0);
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === (view === 'job' ? 'history' : view)));
@@ -725,29 +726,287 @@
     if (wgBusy) return null;
     wgBusy = true;
     const started = Date.now();
-    const tick = setInterval(() => wgActivity(`${title} — ${fmtDuration(Date.now() - started)}`, ['Working on the server … this usually takes 20–90 seconds.'], 'busy'), 1000);
-    wgActivity(title, ['Working on the server … this usually takes 20–90 seconds.'], 'busy');
+    const opId = `op-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let live = [];
+    let polling = true;
+    const show = () =>
+      wgActivity(
+        `${title} — ${fmtDuration(Date.now() - started)}`,
+        live.length ? live : ['Connecting to the server …'],
+        'busy'
+      );
+    show();
+    const tick = setInterval(show, 1000);
+    // Live output while the request runs
+    (async () => {
+      while (polling) {
+        await new Promise((r) => setTimeout(r, 1000));
+        if (!polling) break;
+        try {
+          const op = await fetch(`/api/wg/ops/${opId}`, { credentials: 'same-origin' }).then((r) => r.json());
+          if (polling && op && Array.isArray(op.lines) && op.lines.length) live = op.lines;
+        } catch {
+          /* keep waiting */
+        }
+      }
+    })();
     try {
       const res = await fetch(url, {
         method,
-        headers: body ? { 'Content-Type': 'application/json' } : {},
+        headers: { ...(body ? { 'Content-Type': 'application/json' } : {}), 'x-op-id': opId },
         body: body ? JSON.stringify(body) : undefined,
         credentials: 'same-origin',
       });
       const data = await res.json().catch(() => ({ ok: false, error: `Request failed (${res.status})`, log: [] }));
       if (res.status === 401) showLogin();
+      polling = false;
       clearInterval(tick);
       const lines = [...(data.log || [])];
       if (!data.ok) lines.push(`ERROR: ${data.error}`);
       wgActivity(`${title} — ${data.ok ? 'done' : 'failed'} in ${fmtDuration(Date.now() - started)}`, lines, data.ok ? 'ok' : 'bad');
+      fetch(`/api/wg/ops/${opId}`, { method: 'DELETE', credentials: 'same-origin' }).catch(() => {});
       return data;
     } catch (e) {
+      polling = false;
       clearInterval(tick);
-      wgActivity(`${title} — failed`, [`ERROR: ${e.message}`], 'bad');
+      wgActivity(`${title} — failed`, [...live, `ERROR: ${e.message}`], 'bad');
       return null;
     } finally {
       wgBusy = false;
     }
+  }
+
+  // ---- scan report ----
+  function issueClass(level) {
+    return { block: 'bad', warn: 'warn', info: 'info', ok: 'good' }[level] || 'info';
+  }
+
+  function renderScan(r, title) {
+    const issues = el(
+      'ul',
+      { class: 'issues' },
+      r.issues.map((i) => el('li', { class: issueClass(i.level) }, el('b', {}, { block: 'Blocks setup', warn: 'Warning', info: 'Note', ok: 'OK' }[i.level] || i.level), ' ', i.text))
+    );
+    const tunnels = r.tunnels.length
+      ? r.tunnels.map((t) =>
+          el(
+            'div',
+            { class: 'scan-tunnel' },
+            el(
+              'div',
+              { class: 'scan-tunnel-head' },
+              el('b', { class: 'mono' }, t.name),
+              el('span', { class: `chip${t.managed ? ' main' : ''}` }, t.managed ? `DreamNodes ${t.role || ''}` : 'other setup'),
+              el('span', { class: `chip${t.up ? '' : ' used'}` }, t.up ? 'up' : 'down'),
+              t.listenPort ? el('span', { class: 'chip' }, `UDP ${t.listenPort}`) : null,
+              t.addresses.length ? el('span', { class: 'chip' }, t.addresses.join(', ')) : null,
+              t.fwmark ? el('span', { class: 'chip' }, `fwmark ${t.fwmark}`) : null,
+              t.service ? el('span', { class: 'chip' }, `service ${t.service}`) : null
+            ),
+            t.peers.length
+              ? el(
+                  'table',
+                  { class: 'nodes compact' },
+                  el('thead', {}, el('tr', {}, ['Peer', 'Endpoint', 'Allowed IPs', 'Last handshake', 'Traffic'].map((h) => el('th', {}, h)))),
+                  el(
+                    'tbody',
+                    {},
+                    t.peers.map((p) =>
+                      el(
+                        'tr',
+                        {},
+                        el('td', { class: 'mono' }, p.nodeName ? `${p.nodeName} (${p.publicKey})` : p.publicKey),
+                        el('td', { class: 'mono' }, p.endpoint || '—'),
+                        el('td', { class: 'mono' }, p.allowedIps.join(', ') || '—'),
+                        el('td', {}, el('span', { class: 'status-cell' }, el('span', { class: `dot ${p.online ? 'ok' : 'bad'}` }), fmtAgo(p.lastHandshakeSecs))),
+                        el('td', { class: 'mono' }, `↓ ${fmtBytes(p.rx)} ↑ ${fmtBytes(p.tx)}`)
+                      )
+                    )
+                  )
+                )
+              : el('p', { class: 'muted small' }, 'No peers.')
+          )
+        )
+      : [el('p', { class: 'muted small' }, 'No WireGuard tunnels on this server.')];
+
+    const fwd = r.forwards.length
+      ? el(
+          'table',
+          { class: 'nodes compact' },
+          el('thead', {}, el('tr', {}, ['Public side', 'Goes to', 'Through', 'Set up by'].map((h) => el('th', {}, h)))),
+          el(
+            'tbody',
+            {},
+            r.forwards.map((f) =>
+              el(
+                'tr',
+                { title: f.raw },
+                el('td', { class: 'mono' }, `${f.publicIp}${f.ports !== 'all' ? `:${f.ports}` : ' (all ports)'} ${f.proto !== 'all' ? f.proto.toUpperCase() : ''}`),
+                el('td', { class: 'mono' }, f.nodeName ? `${f.nodeName} · ${f.to}` : f.to),
+                el(
+                  'td',
+                  {},
+                  f.route.via === 'internet'
+                    ? 'the internet'
+                    : el('span', { class: 'status-cell' }, f.route.endpoint != null ? el('span', { class: `dot ${f.route.online ? 'ok' : 'bad'}` }) : '', `${f.route.via}${f.route.endpoint ? ` → ${f.route.endpoint}` : ''}`)
+                ),
+                el('td', {}, f.managed ? 'DreamNodes' : 'other setup')
+              )
+            )
+          )
+        )
+      : el('p', { class: 'muted small' }, 'No port forwards.');
+
+    return el(
+      'div',
+      { class: 'scan' },
+      el(
+        'div',
+        { class: 'scan-head' },
+        el('h3', {}, title || `Scan of ${r.host}`),
+        el('span', { class: `pill ${r.blocked ? 'failed' : 'success'}` }, r.blocked ? 'clash found' : 'ready')
+      ),
+      el(
+        'div',
+        { class: 'hub-meta' },
+        el('span', {}, 'OS ', el('b', {}, r.os)),
+        el('span', {}, 'Kernel ', el('b', {}, r.kernel)),
+        el('span', {}, 'WireGuard tools ', el('b', {}, r.wireguardTools ? 'installed' : 'not installed')),
+        el('span', {}, 'IP forwarding ', el('b', {}, r.ipForward ? 'on' : 'off')),
+        el('span', {}, 'Firewall ', el('b', {}, r.firewall)),
+        el('span', {}, 'UDP ports in use ', el('b', {}, r.udpPorts.join(', ') || 'none'))
+      ),
+      issues,
+      el('h4', {}, `WireGuard tunnels (${r.tunnels.length})`),
+      ...tunnels,
+      el('h4', {}, `Port forwards — what goes where (${r.forwards.length})`),
+      fwd,
+      r.masquerade.length
+        ? el('p', { class: 'muted small' }, `Address translation (SNAT/MASQUERADE): ${r.masquerade.map((m) => `${m.outIf ? `out via ${m.outIf}` : ''}${m.src ? ` from ${m.src}` : ''}${m.toSource ? ` as ${m.toSource}` : ''}`.trim() || m.raw).join(' · ')}`)
+        : null,
+      r.nftRules.length ? el('details', { class: 'advanced' }, el('summary', {}, `nftables NAT rules (${r.nftRules.length})`), el('pre', { class: 'mono small' }, r.nftRules.join('\n'))) : null,
+      el('details', { class: 'advanced' }, el('summary', {}, 'Routing rules'), el('pre', { class: 'mono small' }, r.rules.join('\n')))
+    );
+  }
+
+  // ---- live console ----
+  const wgConsoles = {};
+  function stopConsoles() {
+    for (const c of Object.values(wgConsoles)) {
+      clearTimeout(c.timer);
+      c.running = false;
+    }
+  }
+
+  function getConsole(hub) {
+    if (wgConsoles[hub.id]) return wgConsoles[hub.id];
+    const log = el('div', { class: 'terminal mono console-log', role: 'log' });
+    const bar = el('div', { class: 'console-bar' });
+    const c = { running: false, prev: null, since: Math.floor(Date.now() / 1000) - 600, timer: null };
+    const toggle = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'Pause');
+    const line = (cls, text) => {
+      log.append(el('div', { class: `ln ${cls}` }, el('span', { class: 'ts' }, new Date().toLocaleTimeString([], { hour12: false })), text));
+      while (log.childElementCount > 1500) log.firstElementChild.remove();
+      log.scrollTop = log.scrollHeight;
+    };
+    const poll = async () => {
+      if (!c.running) return;
+      try {
+        const r = await fetch(`/api/wg/hubs/${hub.id}/console?since=${c.since}`, { credentials: 'same-origin' }).then((x) => x.json());
+        if (!r.ok) throw new Error(r.error || 'unknown error');
+        const s = r.result;
+        const p = c.prev;
+        if (!p) {
+          const on = s.peers.filter((x) => x.online).length;
+          line('info', `Connected to ${hub.name}: tunnel ${s.serviceActive ? 'UP' : 'DOWN'}, ${on}/${s.peers.length} node(s) online, ${s.forwards.length} forward rule(s), connections tracked ${s.conntrack.count}/${s.conntrack.max}, load ${s.load}`);
+          if (!s.serviceActive) line('error', 'The tunnel service (wg-quick@dntun) is not running on the hub!');
+          for (const x of s.peers) if (!x.online) line('error', `${x.name} is OFFLINE — last handshake ${fmtAgo(x.lastHandshakeSecs)}`);
+        } else {
+          if (p.serviceActive !== s.serviceActive) line(s.serviceActive ? 'info' : 'error', s.serviceActive ? 'Tunnel service is back UP' : 'Tunnel service went DOWN on the hub!');
+          const prevPeers = Object.fromEntries(p.peers.map((x) => [x.name, x]));
+          for (const x of s.peers) {
+            const q = prevPeers[x.name];
+            if (!q) line('info', `New peer ${x.name} appeared`);
+            else if (q.online !== x.online) line(x.online ? 'info' : 'error', x.online ? `${x.name} is back ONLINE` : `${x.name} went OFFLINE — last handshake ${fmtAgo(x.lastHandshakeSecs)}`);
+            else if (q.endpoint && x.endpoint && q.endpoint !== x.endpoint) line('warn', `${x.name} now connects from ${x.endpoint} (was ${q.endpoint})`);
+          }
+          const prevF = Object.fromEntries(p.forwards.map((f) => [`${f.publicIp}|${f.proto}|${f.ports}|${f.to}`, f]));
+          for (const f of s.forwards) {
+            const q = prevF[`${f.publicIp}|${f.proto}|${f.ports}|${f.to}`];
+            const d = q ? f.pkts - q.pkts : 0;
+            if (d > 0) line('out', `${f.publicIp}${f.ports !== 'all' ? `:${f.ports}` : ''} ${f.proto.toUpperCase()} → ${f.nodeName || f.to}: +${d} new connection${d > 1 ? 's' : ''}`);
+          }
+          if (s.conntrack.max && s.conntrack.count / s.conntrack.max > 0.8) line('warn', `Connection table ${Math.round((s.conntrack.count / s.conntrack.max) * 100)}% full (${s.conntrack.count}/${s.conntrack.max}) — possible attack or leak`);
+        }
+        for (const j of s.journal) line(/fail|error|unable/i.test(j) ? 'error' : 'arrow', `[wg-quick] ${j}`);
+        for (const k of s.kernel) line(/full|dropping|error/i.test(k) ? 'error' : 'warn', `[kernel] ${k}`);
+        // live status bar
+        const dt = p ? Math.max(1, s.time - p.time) : 0;
+        bar.replaceChildren(
+          ...s.peers.map((x) => {
+            const q = p && p.peers.find((y) => y.name === x.name);
+            const rate = q && dt ? `↓ ${fmtBytes(Math.max(0, (x.rx - q.rx) / dt))}/s ↑ ${fmtBytes(Math.max(0, (x.tx - q.tx) / dt))}/s` : `↓ ${fmtBytes(x.rx)} ↑ ${fmtBytes(x.tx)}`;
+            return el('span', { class: 'chip' }, el('span', { class: `dot ${x.online ? 'ok' : 'bad'}`, style: 'margin-right:6px' }), `${x.name} · ${rate}`);
+          }),
+          el('span', { class: 'chip' }, `conntrack ${s.conntrack.count}`),
+          el('span', { class: 'chip' }, `load ${s.load}`)
+        );
+        c.prev = s;
+        c.since = s.time;
+      } catch (e) {
+        line('error', `Could not read the hub: ${e.message}`);
+      }
+      if (c.running) c.timer = setTimeout(poll, 5000);
+    };
+    c.start = () => {
+      if (c.running) return;
+      c.running = true;
+      toggle.textContent = 'Pause';
+      poll();
+    };
+    c.stop = () => {
+      c.running = false;
+      clearTimeout(c.timer);
+      toggle.textContent = 'Resume';
+    };
+    toggle.addEventListener('click', () => (c.running ? c.stop() : c.start()));
+    c.el = el(
+      'div',
+      { class: 'console' },
+      el(
+        'div',
+        { class: 'terminal-head' },
+        el('span', { class: 'dot live' }),
+        el('span', { class: 'small' }, `Live console — ${hub.name} (updates every 5 s)`),
+        el('span', { style: 'margin-left:auto;display:flex;gap:8px' }, toggle, el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => log.replaceChildren() }, 'Clear'))
+      ),
+      bar,
+      log
+    );
+    c.open = false;
+    wgConsoles[hub.id] = c;
+    return c;
+  }
+
+  // inspect panels and open forms survive re-renders
+  const wgInspect = {};
+  const wgForms = {};
+  function keepForm(key, build) {
+    if (!wgForms[key]) wgForms[key] = build();
+    return wgForms[key];
+  }
+  function closeForm() {
+    if (wgOpen) delete wgForms[wgOpen];
+    wgOpen = null;
+    renderTunnels();
+  }
+
+  async function inspectHub(hub) {
+    wgInspect[hub.id] = el('div', { class: 'scan muted' }, 'Scanning the hub …');
+    renderTunnels();
+    const r = await wgRun(`Inspecting ${hub.name}`, 'GET', `/api/wg/hubs/${hub.id}/inspect`);
+    wgInspect[hub.id] = r && r.ok ? renderScan(r.result, `Everything on ${hub.name} (${hub.host})`) : el('div', { class: 'scan' }, el('p', { class: 'field-error' }, (r && r.error) || 'Scan failed'));
+    renderTunnels();
   }
 
   async function showTunnels() {
@@ -877,6 +1136,18 @@
   }
 
   // ---- forms ----
+  async function scanInto(form, extra) {
+    const v = wgFormValues(form);
+    const slot = $('.scan-slot', form);
+    slot.replaceChildren(el('div', { class: 'scan muted' }, 'Scanning …'));
+    const r = await wgRun(`Scanning ${v.host || 'VPS'}`, 'POST', '/api/wg/scan', { ...v, ...extra });
+    if (r && r.ok) slot.replaceChildren(renderScan(r.result));
+    else {
+      if (r && r.fields) markErrors(form, r.fields);
+      slot.replaceChildren(el('p', { class: 'field-error' }, (r && r.error) || 'Scan failed'));
+    }
+  }
+
   function hubForm() {
     const f = el(
       'form',
@@ -889,16 +1160,28 @@
       ),
       el('div', { class: 'row row-3' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: '87.76.191.230' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' }))),
       el('div', { class: 'row row-3' }, wgField('Root password', wgPwInput('password')), wgField('WireGuard port (UDP)', wgInput('listenPort', { type: 'number', value: 51820, class: 'mono' })), wgField('Tunnel network', wgInput('subnetOctet', { type: 'number', value: 66, min: 0, max: 255, class: 'mono' }), '10.<this>.0.0/24')),
-      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Set up hub'), wgHubs.length ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel') : null)
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-outline', type: 'button', onclick: () => scanInto(f, { role: 'hub' }) }, 'Scan VPS first'),
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Set up hub'),
+        wgHubs.length ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: closeForm }, 'Cancel') : null,
+        el('span', { class: 'muted small' }, 'Setup scans automatically too and stops if anything would clash.')
+      ),
+      el('div', { class: 'scan-slot' })
     );
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
       const r = await wgRun(`Setting up hub ${v.host}`, 'POST', '/api/wg/hubs', v);
       if (r && r.ok) {
+        delete wgForms.hub;
         wgOpen = null;
         await loadTunnels();
-      } else if (r && r.fields) markErrors(f, r.fields);
+      } else if (r) {
+        if (r.fields) markErrors(f, r.fields);
+        if (r.scan) $('.scan-slot', f).replaceChildren(renderScan(r.scan));
+      }
     });
     return f;
   }
@@ -918,7 +1201,14 @@
         'Dedicated IP: every port on that hub IP goes to this node (players join on that IP as usual). Ports: only the range you choose is forwarded, so one hub IP can serve several nodes. The hub\'s SSH and WireGuard ports are never forwarded.'
       ),
       editor,
-      el('div', { class: 'form-actions', style: 'margin-top:16px' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Connect node'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel'))
+      el(
+        'div',
+        { class: 'form-actions', style: 'margin-top:16px' },
+        el('button', { class: 'btn btn-outline', type: 'button', onclick: () => scanInto(f, { role: 'node', hubId: hub.id }) }, 'Scan VPS first'),
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Connect node'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: closeForm }, 'Cancel')
+      ),
+      el('div', { class: 'scan-slot' })
     );
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -926,9 +1216,13 @@
       const body = { hubId: hub.id, name: v.name, host: v.host, sshPort: v.sshPort, password: v.password, forwards: editor.read() };
       const r = await wgRun(`Connecting ${v.host} to ${hub.name}`, 'POST', '/api/wg/nodes', body);
       if (r && r.ok) {
+        delete wgForms[`node:${hub.id}`];
         wgOpen = null;
         await loadTunnels();
-      } else if (r && r.fields) markErrors(f, r.fields);
+      } else if (r) {
+        if (r.fields) markErrors(f, r.fields);
+        if (r.scan) $('.scan-slot', f).replaceChildren(renderScan(r.scan));
+      }
     });
     return f;
   }
@@ -941,12 +1235,13 @@
       el('h3', {}, `Public access for ${node.name}`),
       el('div', { class: 'row row-2' }, wgField('Node name', wgInput('name', { value: node.name })), el('div')),
       editor,
-      el('div', { class: 'form-actions', style: 'margin-top:16px' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save & apply'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel'))
+      el('div', { class: 'form-actions', style: 'margin-top:16px' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save & apply'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: closeForm }, 'Cancel'))
     );
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const r = await wgRun(`Updating ${node.name}`, 'PUT', `/api/wg/nodes/${node.id}`, { name: wgFormValues(f).name, forwards: editor.read() });
       if (r && r.ok) {
+        delete wgForms[`edit:${node.id}`];
         wgOpen = null;
         await loadTunnels();
       } else if (r && r.fields) markErrors(f, r.fields);
@@ -958,7 +1253,7 @@
   function renderTunnels() {
     const root = $('#tunnels');
     const parts = [];
-    if (wgOpen === 'hub') parts.push(hubForm());
+    if (wgOpen === 'hub') parts.push(keepForm('hub', hubForm));
     if (!wgHubs.length && wgOpen !== 'hub') {
       parts.push(el('div', { class: 'card glass empty' }, el('h3', {}, 'No hub yet'), el('p', {}, 'Start by setting up your DDoS-protected VPS as the hub.')));
     }
@@ -1033,6 +1328,22 @@
             { class: 'hub-actions' },
             el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { wgOpen = `node:${hub.id}`; renderTunnels(); } }, '+ Connect node'),
             el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { wgStatus[hub.id] = null; renderTunnels(); refreshHubStatus(hub.id); } }, 'Refresh'),
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => inspectHub(hub) }, 'Inspect'),
+            el(
+              'button',
+              {
+                class: 'btn btn-ghost btn-sm',
+                type: 'button',
+                onclick: () => {
+                  const c = getConsole(hub);
+                  c.open = !c.open;
+                  if (c.open) c.start();
+                  else c.stop();
+                  renderTunnels();
+                },
+              },
+              wgConsoles[hub.id] && wgConsoles[hub.id].open ? 'Hide console' : 'Live console'
+            ),
             hub.nodes.length
               ? null
               : el(
@@ -1065,8 +1376,17 @@
               'On a Pterodactyl node behind the tunnel, create its allocations on IP 0.0.0.0 (or its tunnel IP) and set the alias to the hub IP players should use.'
             )
           : null,
-        wgOpen === `node:${hub.id}` ? nodeForm(hub) : null,
-        ...hub.nodes.filter((n) => wgOpen === `edit:${n.id}`).map((n) => editForm(hub, n))
+        wgOpen === `node:${hub.id}` ? keepForm(`node:${hub.id}`, () => nodeForm(hub)) : null,
+        ...hub.nodes.filter((n) => wgOpen === `edit:${n.id}`).map((n) => keepForm(`edit:${n.id}`, () => editForm(hub, n))),
+        wgInspect[hub.id]
+          ? el(
+              'div',
+              { class: 'inline-form' },
+              el('div', { style: 'display:flex;justify-content:flex-end' }, el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { delete wgInspect[hub.id]; renderTunnels(); } }, 'Close scan')),
+              wgInspect[hub.id]
+            )
+          : null,
+        wgConsoles[hub.id] && wgConsoles[hub.id].open ? wgConsoles[hub.id].el : null
       );
       parts.push(card);
     }

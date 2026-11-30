@@ -374,3 +374,27 @@ input[aria-invalid=true] { border-color: rgba(239, 68, 68, .7); box-shadow: 0 0 
   .nodes .actions .btn { margin: 6px 6px 0 0; }
   .fw-row { grid-template-columns: 1fr 1fr; }
 }
+
+/* ---------- scan + console ---------- */
+.scan { margin-top: 16px; border-top: 1px solid var(--border-subtle); padding-top: 16px; }
+.scan-head { display: flex; align-items: center; gap: 12px; margin-bottom: 6px; }
+.scan-head h3 { font-size: 16px; }
+.scan h4 { font: 600 13px var(--font-head); margin: 18px 0 8px; color: var(--text-muted); text-transform: uppercase; letter-spacing: .08em; }
+.scan pre { white-space: pre-wrap; background: rgba(4,6,10,.7); border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 10px; color: var(--text-muted); }
+.issues { list-style: none; margin: 14px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.issues li { padding: 9px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-subtle); }
+.issues li b { margin-right: 6px; }
+.issues li.bad { border-color: rgba(239,68,68,.4); background: rgba(239,68,68,.08); color: #fecaca; }
+.issues li.warn { border-color: rgba(245,158,11,.35); background: rgba(245,158,11,.07); color: #fde68a; }
+.issues li.info { border-color: rgba(0,240,255,.2); background: rgba(0,240,255,.04); color: var(--text-muted); }
+.issues li.good { border-color: rgba(16,185,129,.35); background: rgba(16,185,129,.08); color: #a7f3d0; }
+.scan-tunnel { border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); padding: 12px 14px; margin-bottom: 10px; background: rgba(7,9,14,.45); }
+.scan-tunnel-head { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.scan-tunnel-head b { margin-right: 6px; font-size: 14px; }
+.nodes.compact { margin-top: 10px; font-size: 12.5px; }
+.nodes.compact td { padding: 8px 10px; }
+.console { margin-top: 18px; border: 1px solid var(--border-glow); border-radius: var(--radius-sm); overflow: hidden; }
+.console .terminal-head { gap: 10px; }
+.console-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); background: rgba(7,9,14,.6); min-height: 44px; }
+.console-log { height: 320px; }
+.terminal .ln.out { color: #c8d3e3; }

@@ -262,21 +262,67 @@ app.delete(
 );
 
 // ---- WireGuard tunnels ----
-// Each action runs synchronously (typically 20–90 s) and returns its log lines.
+// Each action runs inside its request (typically 20–90 s). While it runs, its log lines are
+// saved under the browser-chosen operation id (x-op-id header) so the page can show them live.
 function wgAction(fn) {
   return async (req, res) => {
+    const opId = /^[a-z0-9-]{8,40}$/.test(req.get('x-op-id') || '') ? req.get('x-op-id') : null;
     const log = [];
-    const push = (line) => log.push(String(line));
+    let timer = null;
+    let saving = Promise.resolve();
+    const save = (extra = {}) => {
+      if (!opId) return Promise.resolve();
+      saving = saving
+        .then(() => store.kvPut('wg_ops', opId, { id: opId, lines: log.slice(-400), updatedAt: Date.now(), ...extra }))
+        .catch(() => {});
+      return saving;
+    };
+    const push = (line) => {
+      log.push(`${new Date().toISOString().slice(11, 19)}  ${String(line)}`);
+      if (opId && !timer) {
+        timer = setTimeout(() => {
+          timer = null;
+          save({ done: false });
+        }, 700);
+      }
+    };
+    const finish = async (body) => {
+      clearTimeout(timer);
+      timer = null;
+      await save({ done: true, ok: body.ok, error: body.error || null });
+    };
     try {
       const result = await fn(req, push);
-      res.json({ ok: true, result, log });
+      const body = { ok: true, result, log };
+      await finish(body);
+      res.json(body);
     } catch (e) {
       const status = e instanceof wg.UserError ? 400 : 502;
       if (!(e instanceof wg.UserError)) console.error(e);
-      res.status(status).json({ ok: false, error: e.message, fields: e.fields, log });
+      const body = { ok: false, error: e.message, fields: e.fields, scan: e.scan, log };
+      await finish(body);
+      res.status(status).json(body);
     }
   };
 }
+
+app.get(
+  '/api/wg/ops/:id',
+  wrap(async (req, res) => {
+    if (!/^[a-z0-9-]{8,40}$/.test(req.params.id)) return res.status(400).json({ error: 'bad id' });
+    res.json((await store.kvGet('wg_ops', req.params.id)) || { id: req.params.id, lines: [], done: false });
+  })
+);
+app.delete(
+  '/api/wg/ops/:id',
+  wrap(async (req, res) => {
+    if (/^[a-z0-9-]{8,40}$/.test(req.params.id)) await store.kvDelete('wg_ops', req.params.id);
+    res.json({ ok: true });
+  })
+);
+app.post('/api/wg/scan', wgAction((req) => wg.scanServer(store, req.body || {})));
+app.get('/api/wg/hubs/:id/inspect', wgAction((req) => wg.inspectHub(store, req.params.id)));
+app.get('/api/wg/hubs/:id/console', wgAction((req) => wg.hubConsole(store, req.params.id, req.query.since)));
 
 app.get('/api/wg/hubs', wrap(async (_req, res) => res.json(await wg.listHubs(store))));
 app.post('/api/wg/hubs', wgAction((req, log) => wg.setupHub(store, req.body || {}, log)));
