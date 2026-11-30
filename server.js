@@ -1,0 +1,263 @@
+'use strict';
+// DreamNodes Control — web control panel for DreamNodes infrastructure work.
+// Feature 1: one-click Pterodactyl Panel + Wings on a fresh VPS.
+//
+// Runs on Vercel (serverless; jobs in Supabase) or anywhere with `npm start` (jobs in ./data).
+
+const fs = require('fs');
+const path = require('path');
+const crypto = require('crypto');
+const express = require('express');
+const { STEPS, newJobRecord, startInstall, checkReportToken, handleReport, publicJob, probe } = require('./lib/jobs');
+const { parseCreds, parseInstall } = require('./lib/validate');
+const { createStore } = require('./lib/store');
+
+// ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
+const envPath = path.join(__dirname, '.env');
+if (!process.env.VERCEL && fs.existsSync(envPath)) {
+  for (const line of fs.readFileSync(envPath, 'utf8').split('\n')) {
+    const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
+    if (m && process.env[m[1]] === undefined) process.env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+  }
+}
+
+const MAX_PARALLEL = Number(process.env.MAX_PARALLEL_INSTALLS) || 5;
+const store = createStore();
+
+// ---- auth ---------------------------------------------------------------------------
+let ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';
+if (!ADMIN_PASSWORD && !process.env.VERCEL) {
+  ADMIN_PASSWORD = crypto.randomBytes(12).toString('base64url');
+  console.log(`\n  DreamNodes Control — no ADMIN_PASSWORD set. Login password for this run: ${ADMIN_PASSWORD}\n`);
+}
+const SESSION_SECRET =
+  process.env.SESSION_SECRET || crypto.createHash('sha256').update(`dn-session:${ADMIN_PASSWORD}:${process.env.CP_DB_SECRET || ''}`).digest('hex');
+const SESSION_TTL = 7 * 24 * 3600 * 1000;
+
+function safeEqual(a, b) {
+  const x = crypto.createHash('sha256').update(String(a)).digest();
+  const y = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(x, y);
+}
+function sign(v) {
+  return crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url');
+}
+function makeToken() {
+  const exp = String(Date.now() + SESSION_TTL);
+  return `${exp}.${sign(exp)}`;
+}
+function validToken(token) {
+  if (!token) return false;
+  const [exp, sig] = token.split('.');
+  if (!exp || !sig || Number(exp) < Date.now()) return false;
+  return safeEqual(sig, sign(exp));
+}
+function getCookie(req, name) {
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(v.join('='));
+  }
+  return null;
+}
+
+// Login rate limit: 10 attempts / 15 min / IP (per server instance).
+const attempts = new Map();
+function rateLimited(ip) {
+  const now = Date.now();
+  const list = (attempts.get(ip) || []).filter((t) => now - t < 15 * 60 * 1000);
+  attempts.set(ip, list);
+  return list.length >= 10;
+}
+
+/** Public base URL the VPS reporter posts back to. */
+function publicBaseUrl(req) {
+  if (process.env.PUBLIC_URL) return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  if (process.env.VERCEL_PROJECT_PRODUCTION_URL) return `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`;
+  return `${req.protocol}://${req.get('host')}`;
+}
+
+const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+// ---- app ------------------------------------------------------------------------------
+const app = express();
+app.disable('x-powered-by');
+app.set('trust proxy', process.env.VERCEL || process.env.TRUST_PROXY === '1' ? 1 : false);
+
+app.use((req, res, next) => {
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'same-origin');
+  res.setHeader('Cache-Control', 'no-store');
+  next();
+});
+
+// ---- reports from the VPS (token-authenticated, raw body) ----
+app.post(
+  '/api/report/:id',
+  express.raw({ type: () => true, limit: '1mb' }),
+  wrap(async (req, res) => {
+    const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    const job = await store.get(req.params.id);
+    if (!checkReportToken(job, token)) return res.status(403).json({ error: 'forbidden' });
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const result = await handleReport(store, job, body, {
+      offset: Number(req.query.offset) || 0,
+      done: req.query.done === '1',
+    });
+    res.json(result);
+  })
+);
+
+app.use(express.json({ limit: '64kb' }));
+
+app.post(
+  '/api/login',
+  wrap(async (req, res) => {
+    if (!ADMIN_PASSWORD) return res.status(500).json({ error: 'ADMIN_PASSWORD is not set on the server.' });
+    const ip = req.ip;
+    if (rateLimited(ip)) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
+    const pw = typeof req.body.password === 'string' ? req.body.password : '';
+    if (!safeEqual(pw, ADMIN_PASSWORD)) {
+      attempts.get(ip).push(Date.now());
+      await new Promise((r) => setTimeout(r, 400));
+      return res.status(401).json({ error: 'Wrong password' });
+    }
+    attempts.delete(ip);
+    const secure = req.secure ? '; Secure' : '';
+    res.setHeader(
+      'Set-Cookie',
+      `dn_session=${encodeURIComponent(makeToken())}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}`
+    );
+    res.json({ ok: true });
+  })
+);
+
+app.post('/api/logout', (_req, res) => {
+  res.setHeader('Set-Cookie', 'dn_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
+  res.json({ ok: true });
+});
+
+// Everything below needs a session.
+app.use('/api', (req, res, next) => {
+  if (!validToken(getCookie(req, 'dn_session'))) return res.status(401).json({ error: 'Not logged in' });
+  next();
+});
+
+app.get('/api/me', (_req, res) => res.json({ ok: true, steps: STEPS, storage: store.kind }));
+
+app.post(
+  '/api/test-connection',
+  wrap(async (req, res) => {
+    const errors = {};
+    const creds = parseCreds(req.body, errors);
+    if (Object.keys(errors).length) return res.status(400).json({ error: 'Check the highlighted fields', fields: errors });
+    try {
+      res.json(await probe(creds));
+    } catch (e) {
+      res.status(502).json({ error: e.message });
+    }
+  })
+);
+
+app.post(
+  '/api/install',
+  wrap(async (req, res) => {
+    const { errors, creds, config } = parseInstall(req.body || {});
+    if (Object.keys(errors).length) return res.status(400).json({ error: 'Check the highlighted fields', fields: errors });
+
+    const running = (await store.list()).filter((j) => j.status === 'running');
+    if (running.length >= MAX_PARALLEL) {
+      return res.status(429).json({ error: `Already running ${running.length} installs. Wait for one to finish.` });
+    }
+    const sameHost = running.find((j) => j.host === creds.host);
+    if (sameHost) return res.status(409).json({ error: `An install is already running on ${creds.host}.`, jobId: sameHost.id });
+
+    // eslint-disable-next-line no-unused-vars
+    const { adminPassword, dbPassword, cfToken, smtpPassword, ...publicSettings } = config;
+    publicSettings.cloudflare = Boolean(cfToken);
+    const { job, reportToken } = newJobRecord({ creds, config, publicSettings });
+    await store.create(job);
+
+    // Runs SSH + upload + DNS + launch inside this request (well under a minute), then returns.
+    await startInstall(store, job, {
+      creds,
+      config,
+      reportToken,
+      reportUrl: `${publicBaseUrl(req)}/api/report/${job.id}`,
+    });
+    res.json({ id: job.id, status: job.status, error: job.error || null });
+  })
+);
+
+app.get(
+  '/api/jobs',
+  wrap(async (_req, res) => {
+    const jobs = await store.list();
+    res.json(
+      jobs.map((j) => ({
+        id: j.id,
+        createdAt: j.created_at,
+        finishedAt: j.finished_at,
+        status: j.status,
+        host: j.host,
+        panelDomain: j.panel_domain,
+        panelUrl: j.panel_url,
+        currentStep: j.current_step,
+        error: j.error,
+        lastReportAt: j.last_report_at,
+      }))
+    );
+  })
+);
+
+app.get(
+  '/api/jobs/:id',
+  wrap(async (req, res) => {
+    const job = await store.get(req.params.id);
+    if (!job) return res.status(404).json({ error: 'Not found' });
+
+    // A go-live check that was cut off (e.g. the request timed out) — close the job out.
+    const lastReport = job.last_report_at ? Date.parse(job.last_report_at) : 0;
+    if (job.status === 'running' && job.steps.verify === 'running' && Date.now() - lastReport > 5 * 60 * 1000) {
+      const msg = 'The go-live check did not complete. Open the panel URL to confirm it loads.';
+      job.steps.verify = 'warn';
+      job.status = 'success';
+      job.finished_at = new Date().toISOString();
+      job.warnings = [...(job.warnings || []), msg];
+      await store.save(job.id, { steps: job.steps, status: job.status, finished_at: job.finished_at, warnings: job.warnings });
+    }
+
+    const after = Math.max(0, Number(req.query.after) || 0);
+    const logs = await store.logs(job.id, after, 1000);
+    res.json({ job: publicJob(job), logs });
+  })
+);
+
+app.delete(
+  '/api/jobs/:id',
+  wrap(async (req, res) => {
+    await store.remove(req.params.id);
+    res.json({ ok: true });
+  })
+);
+
+app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
+
+// eslint-disable-next-line no-unused-vars
+app.use((err, _req, res, _next) => {
+  console.error(err);
+  res.status(500).json({ error: err.message || 'Server error' });
+});
+
+// Local runs serve the UI from ./public (on Vercel the CDN serves it).
+app.use(express.static(path.join(__dirname, 'public'), { extensions: ['html'] }));
+
+module.exports = app;
+
+if (require.main === module) {
+  const PORT = Number(process.env.PORT) || 3000;
+  const HOST = process.env.HOST || '0.0.0.0';
+  app.listen(PORT, HOST, () => {
+    console.log(`DreamNodes Control running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (storage: ${store.kind})`);
+  });
+}

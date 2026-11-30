@@ -1,1 +1,125 @@
-# cp-dreamnodes
+# DreamNodes Control
+
+A private web panel for DreamNodes infrastructure work.
+
+**Feature 1: one-click Pterodactyl Panel + Wings.** Enter a fresh VPS's IP, SSH username and root password, plus your domain, and press **Install**. When it finishes, you open your domain, log in, and can create servers straight away. Nothing is left to do by hand.
+
+What it does:
+
+1. **Connects** over SSH, checks the server and uploads the installer.
+2. **Points your domain** (optional): with a Cloudflare API token, it creates or updates the A records for the panel and node domains, set to DNS only (grey cloud). Without a token, the installer waits up to 5 minutes for you to add the records yourself.
+3. **Installs** PHP 8.3, MariaDB, Redis, Nginx, Composer and the latest Pterodactyl Panel. It creates the database, environment, migrations and eggs, the admin user, queue worker and cron job.
+4. **Configures** the panel name (for example "DreamNodes") and the timezone, and optionally email (SMTP) for password resets.
+5. **Turns on HTTPS** with Let's Encrypt. This is switched on automatically when you enter a domain, and certificates renew by themselves.
+6. **Installs** Docker and the latest Wings. It creates the location, node and port allocations, writes the Wings config, starts Wings and checks that it responds.
+7. **Pre-downloads** the Minecraft Java images in the background, so your first server starts quickly.
+8. **Runs a go-live check** from outside: it opens the panel URL and the node's port 8080 like a browser would. If something is blocked (often the VPS provider's firewall), it tells you exactly which port to open.
+9. **Shows the results**: panel URL, admin login, node details and database password, saved in the install history.
+
+While it runs you see each step and the live installer output.
+
+### Cloudflare token
+
+In Cloudflare go to My Profile → API Tokens → Create Token → "Edit zone DNS" template, and allow it for your zone. The token needs **Zone → DNS → Edit** and **Zone → Zone → Read**. It is used once per install and never saved.
+
+## How it works
+
+Nothing has to stay connected during the 8–15 minute install, so it runs fine on Vercel:
+
+1. **Install request** (a few seconds): the site connects over SSH, uploads the installer plus a small reporter script, sets up DNS, starts both detached on the VPS and disconnects.
+2. **Reporter**: every few seconds the reporter on the VPS sends new installer output back to `/api/report/<job>`, signed with a one-time token. If the site is unreachable for a while, it keeps retrying and resends from where it stopped. When it finishes it deletes its own folder, including the token.
+3. **Browser**: polls the job, showing the steps and live output.
+4. **Storage**: the install history is saved in Supabase (a private `control` schema) on Vercel, or in `./data` when you run the site yourself.
+
+## Requirements
+
+**Target VPS:**
+- A fresh install of Ubuntu 22.04 / 24.04 or Debian 11 / 12
+- KVM or a dedicated server (not OpenVZ or LXC)
+- At least 1 GB RAM and 8 GB free disk
+- Root access, or a sudo user
+- Outbound HTTPS, so it can report progress back to the site
+
+## Deploy on Vercel
+
+The site is an Express app (`server.js`). Vercel hosts it as a function, and `public/` is served by Vercel's CDN.
+
+Environment variables:
+
+| Variable | What it is |
+| --- | --- |
+| `ADMIN_PASSWORD` | Password to sign in to the panel |
+| `SUPABASE_URL` | `https://<project>.supabase.co` |
+| `SUPABASE_ANON_KEY` | The project's anon/publishable key |
+| `CP_DB_SECRET` | Secret the database functions check (its SHA-256 is stored in `control.config`) |
+| `PUBLIC_URL` | *Optional.* The URL the VPS reports to. Defaults to the production domain. |
+
+Set the function timeout to at least 120 seconds (Project → Settings → Functions), because the final go-live check takes up to about a minute.
+
+The database setup is in `supabase/control_schema.sql`. Apply it once and insert the secret's hash:
+
+```sql
+insert into control.config (k, v) values ('api_secret_sha256', encode(extensions.digest('<CP_DB_SECRET>', 'sha256'), 'hex'));
+```
+
+## Run it yourself instead
+
+```bash
+cp .env.example .env        # set ADMIN_PASSWORD (Supabase settings are optional)
+npm install --omit=dev
+npm start                   # → http://localhost:3000, history stored in ./data
+```
+
+The VPS must be able to reach this URL to report progress, so use a public address and set `PUBLIC_URL`.
+
+## Security notes
+
+- The VPS root password is used only during the install request and is never stored or logged. The Cloudflare token is handled the same way.
+- The generated admin and database passwords are saved with the job so you can find them again later. In Supabase they live in a schema the public API cannot read, reachable only through functions that check `CP_DB_SECRET`.
+- Secrets are masked (`••••••••`) in the live log. The installer's own log on the VPS (`/var/log/dreamnodes-install-<id>.log`) is readable by root only.
+- Sign-in uses one password (`ADMIN_PASSWORD`) and signed HttpOnly cookies.
+- Progress reports need a random per-install token. Only its hash is stored.
+
+## Run the installer by hand
+
+`scripts/install-pterodactyl.sh` also works on its own. Create a config file and run:
+
+```bash
+cat > /root/dn.env <<'EOF'
+PANEL_FQDN='panel.example.com'
+NODE_FQDN=''
+USE_SSL='1'
+ADMIN_EMAIL='admin@example.com'
+ADMIN_USER='admin'
+ADMIN_PASS='ChangeMe123'
+DB_PASS='a-long-random-string'
+TIMEZONE='Asia/Kolkata'
+LOCATION_SHORT='in-1'
+LOCATION_LONG='India'
+NODE_NAME='Node-1'
+PORT_START='25565'
+PORT_END='25600'
+EOF
+bash install-pterodactyl.sh /root/dn.env   # deletes the config file once it has read it
+```
+
+## Notes
+
+- Email (SMTP) is not set up. To send password-reset emails, run `php artisan p:environment:mail` in `/var/www/pterodactyl`.
+- If `ufw` is active, the installer opens 80, 443, 8080, 2022, your SSH port and the allocation range. If `ufw` is off, it leaves the firewall alone.
+- The installer refuses to run on a server that already has `/var/www/pterodactyl/.env`, so it can't overwrite a live panel.
+
+## Project layout
+
+```
+server.js                       Express app: auth, API, progress reports
+lib/jobs.js                     Start an install, process reports, go-live check, server probe
+lib/store.js                    Supabase or local-file job storage
+lib/ssh.js, lib/cloudflare.js   SSH and Cloudflare DNS helpers
+lib/validate.js                 Form validation
+scripts/install-pterodactyl.sh  The installer that runs on the VPS
+scripts/reporter.sh             Sends installer output back to the site
+lib/scripts.generated.js        The two scripts bundled for serverless (`npm run build`)
+supabase/control_schema.sql     Database schema and functions
+public/                         Web UI
+```

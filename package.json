@@ -1,0 +1,19 @@
+{
+  "name": "dreamnodes-control",
+  "version": "1.0.0",
+  "private": true,
+  "description": "DreamNodes Control — one-click Pterodactyl Panel + Wings installer over SSH",
+  "main": "server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node server.js",
+    "build": "node tools/bundle-scripts.js"
+  },
+  "engines": {
+    "node": "22.x"
+  },
+  "dependencies": {
+    "express": "^4.22.3",
+    "ssh2": "^1.17.0"
+  }
+}
