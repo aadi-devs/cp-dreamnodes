@@ -22,6 +22,19 @@ While it runs you see each step and the live installer output.
 
 In Cloudflare go to My Profile → API Tokens → Create Token → "Edit zone DNS" template, and allow it for your zone. The token needs **Zone → DNS → Edit** and **Zone → Zone → Read**. It is used once per install and never saved.
 
+**Feature 2: WireGuard tunnels.** Put your nodes behind your DDoS-protected VPS:
+
+- **Hub (one click):** enter the protected VPS's IP and root password. It installs WireGuard (interface `dntun`, tunnel network `10.66.0.0/24`), turns on forwarding and lists the hub's public IPs.
+- **Connect node (one click):** enter a node's IP and root password and choose what it gets from the hub:
+  - **Dedicated IP:** every port on one of the hub's extra IPs goes to that node.
+  - **Port forwards:** a TCP and/or UDP port range on a hub IP (for example `25565–25600`), so one IP can serve several nodes.
+- Players connect to the hub IP and **keep their real IP addresses** (no SNAT). The node answers through the tunnel using policy routing and connection marks. Its own internet access and SSH are untouched, and it works with Docker/Wings published ports.
+- Edit forwards, see online status and traffic, and remove nodes or hubs from the page.
+- The hub's SSH port and WireGuard port are never forwarded. The hub's main IP can only have port ranges forwarded, not all ports.
+- The panel installs its own SSH key on each server (stored encrypted with AES-256-GCM), so later changes don't need the root password. WireGuard private keys stay on their own servers.
+
+On a Pterodactyl node behind the tunnel, create allocations on IP `0.0.0.0` (or the node's tunnel IP), with the alias set to the hub IP players use.
+
 ## How it works
 
 Nothing has to stay connected during the 8–15 minute install, so it runs fine on Vercel:
@@ -52,9 +65,10 @@ Environment variables:
 | `SUPABASE_URL` | `https://<project>.supabase.co` |
 | `SUPABASE_ANON_KEY` | The project's anon/publishable key |
 | `CP_DB_SECRET` | Secret the database functions check (its SHA-256 is stored in `control.config`) |
+| `ENCRYPTION_KEY` | Encrypts the SSH keys the panel keeps for tunnel servers. Don't change it later, or the stored keys can't be read. |
 | `PUBLIC_URL` | *Optional.* The URL the VPS reports to. Defaults to the production domain. |
 
-Set the function timeout to at least 120 seconds (Project → Settings → Functions), because the final go-live check takes up to about a minute.
+Set the function timeout to 300 seconds (Project → Settings → Functions). Tunnel setup runs inside a single request and installs packages, which can take a minute or two.
 
 The database setup is in `supabase/control_schema.sql`. Apply it once and insert the secret's hash:
 
@@ -70,7 +84,7 @@ npm install --omit=dev
 npm start                   # → http://localhost:3000, history stored in ./data
 ```
 
-The VPS must be able to reach this URL to report progress, so use a public address and set `PUBLIC_URL`.
+On your own PC the site follows each install over SSH, so the VPS doesn't need to reach your PC (no public URL needed). Keep the PC on until the install finishes. If you host it on a public server, setting `PUBLIC_URL` switches to the report-back mode used on Vercel.
 
 ## Security notes
 
@@ -117,6 +131,9 @@ lib/jobs.js                     Start an install, process reports, go-live check
 lib/store.js                    Supabase or local-file job storage
 lib/ssh.js, lib/cloudflare.js   SSH and Cloudflare DNS helpers
 lib/validate.js                 Form validation
+lib/wireguard.js                WireGuard hub/node setup, forwarding rules, status
+lib/secretbox.js                Encryption for stored SSH keys
+scripts/wg-*.sh                 WireGuard hub setup, node setup and apply scripts
 scripts/install-pterodactyl.sh  The installer that runs on the VPS
 scripts/reporter.sh             Sends installer output back to the site
 lib/scripts.generated.js        The two scripts bundled for serverless (`npm run build`)

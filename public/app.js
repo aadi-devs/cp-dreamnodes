@@ -134,6 +134,7 @@
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === (view === 'job' ? 'history' : view)));
     if (view === 'job' && id) return showJob(id);
     if (view === 'history') return showHistory();
+    if (view === 'tunnels') return showTunnels();
     $('#view-deploy').hidden = false;
     updateSummary();
   }
@@ -686,6 +687,397 @@
     await render();
     historyTimer = setInterval(render, 8000);
   }
+
+  // ---------------------------------------------------------------------------
+  // WireGuard tunnels
+  // ---------------------------------------------------------------------------
+  let wgHubs = [];
+  let wgStatus = {};
+  let wgOpen = null; // which inline form is open: 'hub' | `node:<hubId>` | `edit:<nodeId>`
+  let wgBusy = false;
+
+  function fmtBytes(n) {
+    if (!n) return '0 B';
+    const u = ['B', 'KB', 'MB', 'GB', 'TB'];
+    const i = Math.min(u.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return `${(n / 1024 ** i).toFixed(i ? 1 : 0)} ${u[i]}`;
+  }
+  function fmtAgo(s) {
+    if (s == null) return 'never';
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    return `${Math.floor(s / 3600)}h ago`;
+  }
+
+  function wgActivity(title, lines, state) {
+    const box = $('#wg-activity');
+    box.hidden = false;
+    $('#wg-activity-title').replaceChildren(state === 'busy' ? el('span', { class: 'dot live', style: 'margin-right:8px' }) : '', title);
+    const log = $('#wg-activity-log');
+    log.replaceChildren(
+      ...lines.map((l) => el('div', { class: `ln ${/^ERROR/.test(l) ? 'error' : l.startsWith('→') ? 'arrow' : 'info'}` }, l))
+    );
+    log.scrollTop = log.scrollHeight;
+  }
+  $('#wg-activity-close').addEventListener('click', () => ($('#wg-activity').hidden = true));
+
+  async function wgRun(title, method, url, body) {
+    if (wgBusy) return null;
+    wgBusy = true;
+    const started = Date.now();
+    const tick = setInterval(() => wgActivity(`${title} — ${fmtDuration(Date.now() - started)}`, ['Working on the server … this usually takes 20–90 seconds.'], 'busy'), 1000);
+    wgActivity(title, ['Working on the server … this usually takes 20–90 seconds.'], 'busy');
+    try {
+      const res = await fetch(url, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : {},
+        body: body ? JSON.stringify(body) : undefined,
+        credentials: 'same-origin',
+      });
+      const data = await res.json().catch(() => ({ ok: false, error: `Request failed (${res.status})`, log: [] }));
+      if (res.status === 401) showLogin();
+      clearInterval(tick);
+      const lines = [...(data.log || [])];
+      if (!data.ok) lines.push(`ERROR: ${data.error}`);
+      wgActivity(`${title} — ${data.ok ? 'done' : 'failed'} in ${fmtDuration(Date.now() - started)}`, lines, data.ok ? 'ok' : 'bad');
+      return data;
+    } catch (e) {
+      clearInterval(tick);
+      wgActivity(`${title} — failed`, [`ERROR: ${e.message}`], 'bad');
+      return null;
+    } finally {
+      wgBusy = false;
+    }
+  }
+
+  async function showTunnels() {
+    $('#view-tunnels').hidden = false;
+    await loadTunnels();
+  }
+
+  async function loadTunnels() {
+    try {
+      wgHubs = await api('GET', '/api/wg/hubs');
+    } catch {
+      return;
+    }
+    if (!wgHubs.length && wgOpen === null) wgOpen = 'hub';
+    renderTunnels();
+    for (const h of wgHubs) refreshHubStatus(h.id);
+  }
+
+  async function refreshHubStatus(hubId) {
+    try {
+      const r = await fetch(`/api/wg/hubs/${hubId}/status`, { credentials: 'same-origin' }).then((x) => x.json());
+      wgStatus[hubId] = r.ok ? r.result : { error: r.error };
+    } catch (e) {
+      wgStatus[hubId] = { error: e.message };
+    }
+    renderTunnels();
+  }
+
+  function wgField(label, input, hint) {
+    return el('label', { class: 'field' }, el('span', {}, label), input, hint ? el('small', { class: 'hint' }, hint) : null);
+  }
+  function wgInput(name, attrs = {}) {
+    return el('input', { name, autocomplete: 'off', spellcheck: 'false', ...attrs });
+  }
+  function wgPwInput(name) {
+    const i = wgInput(name, { type: 'password', autocomplete: 'new-password' });
+    const b = el('button', { type: 'button', class: 'icon-btn', 'aria-label': 'Show', html: ICONS.eye, onclick: () => (i.type = i.type === 'password' ? 'text' : 'password') });
+    return el('div', { class: 'input-wrap' }, i, b);
+  }
+  function wgFormValues(formEl) {
+    const v = {};
+    for (const i of formEl.querySelectorAll('input[name],select[name]')) v[i.name] = i.type === 'checkbox' ? i.checked : i.value;
+    return v;
+  }
+  function markErrors(formEl, fields) {
+    formEl.querySelectorAll('[aria-invalid]').forEach((i) => i.removeAttribute('aria-invalid'));
+    formEl.querySelectorAll('.field-error').forEach((e) => e.remove());
+    for (const [name, msg] of Object.entries(fields || {})) {
+      const i = formEl.querySelector(`[name="${name}"]`);
+      if (!i) continue;
+      i.setAttribute('aria-invalid', 'true');
+      i.closest('.field').append(el('small', { class: 'field-error' }, msg));
+    }
+  }
+
+  // ---- forward editor ----
+  function forwardEditor(hub, forwards, currentNodeId) {
+    const usedElsewhere = new Set();
+    for (const n of hub.nodes) if (n.id !== currentNodeId) for (const f of n.forwards) if (f.proto === 'all') usedElsewhere.add(f.ip);
+    const wrapEl = el('div', { class: 'fw-list' });
+    const rows = el('div');
+    const addRow = (f) => {
+      const ipSel = el(
+        'select',
+        { name: 'fw_ip' },
+        hub.publicIps.map((ip) => el('option', { value: ip }, `${ip}${ip === hub.primaryIp ? ' (main)' : ''}${usedElsewhere.has(ip) ? ' — in use' : ''}`))
+      );
+      ipSel.value = f.ip;
+      const typeSel = el(
+        'select',
+        { name: 'fw_proto' },
+        el('option', { value: 'all' }, 'Dedicated IP (all ports)'),
+        el('option', { value: 'both' }, 'Ports — TCP + UDP'),
+        el('option', { value: 'tcp' }, 'Ports — TCP'),
+        el('option', { value: 'udp' }, 'Ports — UDP')
+      );
+      typeSel.value = f.proto;
+      const from = el('input', { name: 'fw_from', type: 'number', min: 1, max: 65535, class: 'mono', value: f.from || '' , placeholder: 'from'});
+      const to = el('input', { name: 'fw_to', type: 'number', min: 1, max: 65535, class: 'mono', value: f.to || '', placeholder: 'to' });
+      const sync = () => {
+        const all = typeSel.value === 'all';
+        from.disabled = all;
+        to.disabled = all;
+      };
+      typeSel.addEventListener('change', sync);
+      sync();
+      const row = el(
+        'div',
+        { class: 'fw-row' },
+        wgField('Hub IP', ipSel),
+        wgField('Type', typeSel),
+        wgField('First port', from),
+        wgField('Last port', to),
+        el('button', { type: 'button', class: 'icon-btn', title: 'Remove', 'aria-label': 'Remove forward', html: ICONS.x, onclick: () => row.remove() })
+      );
+      rows.append(row);
+    };
+    forwards.forEach(addRow);
+    const free = hub.publicIps.find((ip) => ip !== hub.primaryIp && !usedElsewhere.has(ip));
+    wrapEl.append(
+      rows,
+      el(
+        'button',
+        {
+          type: 'button',
+          class: 'btn btn-ghost btn-sm',
+          onclick: () => addRow(free ? { ip: free, proto: 'all' } : { ip: hub.primaryIp, proto: 'both', from: 25565, to: 25600 }),
+        },
+        '+ Add forward'
+      )
+    );
+    wrapEl.read = () =>
+      [...rows.querySelectorAll('.fw-row')].map((r) => ({
+        ip: r.querySelector('[name=fw_ip]').value,
+        proto: r.querySelector('[name=fw_proto]').value,
+        from: Number(r.querySelector('[name=fw_from]').value),
+        to: Number(r.querySelector('[name=fw_to]').value || r.querySelector('[name=fw_from]').value),
+      }));
+    return wrapEl;
+  }
+
+  function defaultForward(hub) {
+    const used = new Set();
+    for (const n of hub.nodes) for (const f of n.forwards) if (f.proto === 'all') used.add(f.ip);
+    const free = hub.publicIps.find((ip) => ip !== hub.primaryIp && !used.has(ip));
+    return free ? { ip: free, proto: 'all' } : { ip: hub.primaryIp, proto: 'both', from: 25565, to: 25600 };
+  }
+
+  // ---- forms ----
+  function hubForm() {
+    const f = el(
+      'form',
+      { class: 'card glass hub', novalidate: true },
+      el('div', { class: 'card-title' }, el('span', { class: 'num' }, 'HUB'), 'Set up the DDoS-protected VPS'),
+      el(
+        'p',
+        { class: 'muted small', style: 'margin:-8px 0 16px' },
+        'Installs WireGuard on it and turns it into the entry point for your nodes. Use a KVM VPS running Ubuntu or Debian; the root login is needed once.'
+      ),
+      el('div', { class: 'row row-3' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: '87.76.191.230' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' }))),
+      el('div', { class: 'row row-3' }, wgField('Root password', wgPwInput('password')), wgField('WireGuard port (UDP)', wgInput('listenPort', { type: 'number', value: 51820, class: 'mono' })), wgField('Tunnel network', wgInput('subnetOctet', { type: 'number', value: 66, min: 0, max: 255, class: 'mono' }), '10.<this>.0.0/24')),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Set up hub'), wgHubs.length ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel') : null)
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const r = await wgRun(`Setting up hub ${v.host}`, 'POST', '/api/wg/hubs', v);
+      if (r && r.ok) {
+        wgOpen = null;
+        await loadTunnels();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function nodeForm(hub) {
+    const editor = forwardEditor(hub, [defaultForward(hub)]);
+    const f = el(
+      'form',
+      { class: 'inline-form', novalidate: true },
+      el('h3', {}, `Connect a node to ${hub.name}`),
+      el('div', { class: 'row row-3' }, wgField('Node name', wgInput('name', { placeholder: 'adv1' })), wgField('Node IP address', wgInput('host', { class: 'mono', placeholder: '203.0.113.10' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' }))),
+      el('div', { class: 'row row-2' }, wgField('Root password', wgPwInput('password')), el('div')),
+      el('div', { class: 'card-title', style: 'margin:6px 0 10px;font-size:14px' }, 'Public access through the hub'),
+      el(
+        'div',
+        { class: 'note' },
+        'Dedicated IP: every port on that hub IP goes to this node (players join on that IP as usual). Ports: only the range you choose is forwarded, so one hub IP can serve several nodes. The hub\'s SSH and WireGuard ports are never forwarded.'
+      ),
+      editor,
+      el('div', { class: 'form-actions', style: 'margin-top:16px' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Connect node'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel'))
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const body = { hubId: hub.id, name: v.name, host: v.host, sshPort: v.sshPort, password: v.password, forwards: editor.read() };
+      const r = await wgRun(`Connecting ${v.host} to ${hub.name}`, 'POST', '/api/wg/nodes', body);
+      if (r && r.ok) {
+        wgOpen = null;
+        await loadTunnels();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function editForm(hub, node) {
+    const editor = forwardEditor(hub, node.forwards.length ? node.forwards : [], node.id);
+    const f = el(
+      'form',
+      { class: 'inline-form', novalidate: true },
+      el('h3', {}, `Public access for ${node.name}`),
+      el('div', { class: 'row row-2' }, wgField('Node name', wgInput('name', { value: node.name })), el('div')),
+      editor,
+      el('div', { class: 'form-actions', style: 'margin-top:16px' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save & apply'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { wgOpen = null; renderTunnels(); } }, 'Cancel'))
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await wgRun(`Updating ${node.name}`, 'PUT', `/api/wg/nodes/${node.id}`, { name: wgFormValues(f).name, forwards: editor.read() });
+      if (r && r.ok) {
+        wgOpen = null;
+        await loadTunnels();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  // ---- render ----
+  function renderTunnels() {
+    const root = $('#tunnels');
+    const parts = [];
+    if (wgOpen === 'hub') parts.push(hubForm());
+    if (!wgHubs.length && wgOpen !== 'hub') {
+      parts.push(el('div', { class: 'card glass empty' }, el('h3', {}, 'No hub yet'), el('p', {}, 'Start by setting up your DDoS-protected VPS as the hub.')));
+    }
+    for (const hub of wgHubs) {
+      const st = wgStatus[hub.id];
+      const nodeSt = {};
+      if (st && st.nodes) for (const n of st.nodes) nodeSt[n.id] = n;
+      const usedIps = new Set();
+      for (const n of hub.nodes) for (const f of n.forwards) if (f.proto === 'all') usedIps.add(f.ip);
+
+      const pill = !st
+        ? el('span', { class: 'pill' }, 'checking…')
+        : st.error
+          ? el('span', { class: 'pill failed', title: st.error }, 'unreachable')
+          : el('span', { class: `pill ${st.up ? 'success' : 'failed'}` }, st.up ? 'tunnel up' : 'tunnel down');
+
+      const rows = hub.nodes.map((n) => {
+        const s = nodeSt[n.id];
+        const status = !s
+          ? el('span', { class: 'muted' }, '—')
+          : el('span', { class: 'status-cell' }, el('span', { class: `dot ${s.online ? 'ok' : 'bad'}` }), s.online ? `online · ${fmtAgo(s.lastHandshakeSecs)}` : `offline · ${fmtAgo(s.lastHandshakeSecs)}`);
+        const tr = el(
+          'tr',
+          {},
+          el('td', {}, el('div', { style: 'font-weight:600' }, n.name), el('div', { class: 'mono muted' }, n.host)),
+          el('td', { class: 'mono' }, n.tunnelIp),
+          el('td', {}, el('div', { class: 'fw' }, n.forwardsText.length ? n.forwardsText.map((t) => el('span', {}, t)) : el('span', { class: 'muted' }, 'nothing forwarded'))),
+          el('td', {}, status, s ? el('div', { class: 'muted small mono' }, `↓ ${fmtBytes(s.rx)} ↑ ${fmtBytes(s.tx)}`) : null),
+          el(
+            'td',
+            { class: 'actions' },
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { wgOpen = `edit:${n.id}`; renderTunnels(); } }, 'Edit'),
+            el(
+              'button',
+              {
+                class: 'btn btn-danger btn-sm',
+                type: 'button',
+                onclick: async () => {
+                  if (!confirm(`Remove ${n.name} (${n.host}) from the tunnel?\n\nIts forwards stop working right away.`)) return;
+                  const r = await wgRun(`Removing ${n.name}`, 'DELETE', `/api/wg/nodes/${n.id}`);
+                  if (r && r.ok) loadTunnels();
+                },
+              },
+              'Remove'
+            )
+          )
+        );
+        return tr;
+      });
+
+      const card = el(
+        'div',
+        { class: 'card glass hub' },
+        el(
+          'div',
+          { class: 'hub-head' },
+          el(
+            'div',
+            {},
+            el('h2', {}, hub.name, pill),
+            el(
+              'div',
+              { class: 'hub-meta' },
+              el('span', {}, 'Endpoint ', el('b', {}, hub.endpoint)),
+              el('span', {}, 'Tunnel network ', el('b', {}, hub.subnet)),
+              el('span', {}, 'Nodes ', el('b', {}, String(hub.nodes.length)))
+            ),
+            el('div', { class: 'chips' }, hub.publicIps.map((ip) => el('span', { class: `chip${ip === hub.primaryIp ? ' main' : usedIps.has(ip) ? ' used' : ''}` }, `${ip}${ip === hub.primaryIp ? ' · main' : usedIps.has(ip) ? ' · dedicated' : ' · free'}`)))
+          ),
+          el(
+            'div',
+            { class: 'hub-actions' },
+            el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { wgOpen = `node:${hub.id}`; renderTunnels(); } }, '+ Connect node'),
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { wgStatus[hub.id] = null; renderTunnels(); refreshHubStatus(hub.id); } }, 'Refresh'),
+            hub.nodes.length
+              ? null
+              : el(
+                  'button',
+                  {
+                    class: 'btn btn-danger btn-sm',
+                    type: 'button',
+                    onclick: async () => {
+                      if (!confirm(`Remove hub ${hub.name}? WireGuard is switched off on ${hub.host}.`)) return;
+                      const r = await wgRun(`Removing hub ${hub.name}`, 'DELETE', `/api/wg/hubs/${hub.id}`);
+                      if (r && r.ok) loadTunnels();
+                    },
+                  },
+                  'Remove hub'
+                )
+          )
+        ),
+        hub.nodes.length
+          ? el(
+              'table',
+              { class: 'nodes' },
+              el('thead', {}, el('tr', {}, ['Node', 'Tunnel IP', 'Public access', 'Status', ''].map((h) => el('th', {}, h)))),
+              el('tbody', {}, rows)
+            )
+          : el('p', { class: 'muted small', style: 'margin:16px 0 0' }, 'No nodes yet. Connect your first server with “Connect node”.'),
+        hub.nodes.length
+          ? el(
+              'div',
+              { class: 'note', style: 'margin:14px 0 0' },
+              'On a Pterodactyl node behind the tunnel, create its allocations on IP 0.0.0.0 (or its tunnel IP) and set the alias to the hub IP players should use.'
+            )
+          : null,
+        wgOpen === `node:${hub.id}` ? nodeForm(hub) : null,
+        ...hub.nodes.filter((n) => wgOpen === `edit:${n.id}`).map((n) => editForm(hub, n))
+      );
+      parts.push(card);
+    }
+    root.replaceChildren(...parts);
+  }
+
+  $('#add-hub-btn').addEventListener('click', () => {
+    wgOpen = 'hub';
+    renderTunnels();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
 
   boot();
 })();

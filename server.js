@@ -11,6 +11,7 @@ const express = require('express');
 const { STEPS, newJobRecord, startInstall, followInstall, checkReportToken, handleReport, publicJob, probe } = require('./lib/jobs');
 const { parseCreds, parseInstall } = require('./lib/validate');
 const { createStore } = require('./lib/store');
+const wg = require('./lib/wireguard');
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -246,6 +247,31 @@ app.delete(
     res.json({ ok: true });
   })
 );
+
+// ---- WireGuard tunnels ----
+// Each action runs synchronously (typically 20–90 s) and returns its log lines.
+function wgAction(fn) {
+  return async (req, res) => {
+    const log = [];
+    const push = (line) => log.push(String(line));
+    try {
+      const result = await fn(req, push);
+      res.json({ ok: true, result, log });
+    } catch (e) {
+      const status = e instanceof wg.UserError ? 400 : 502;
+      if (!(e instanceof wg.UserError)) console.error(e);
+      res.status(status).json({ ok: false, error: e.message, fields: e.fields, log });
+    }
+  };
+}
+
+app.get('/api/wg/hubs', wrap(async (_req, res) => res.json(await wg.listHubs(store))));
+app.post('/api/wg/hubs', wgAction((req, log) => wg.setupHub(store, req.body || {}, log)));
+app.delete('/api/wg/hubs/:id', wgAction((req, log) => wg.removeHub(store, req.params.id, log)));
+app.get('/api/wg/hubs/:id/status', wgAction((req) => wg.hubStatus(store, req.params.id)));
+app.post('/api/wg/nodes', wgAction((req, log) => wg.addNode(store, req.body || {}, log)));
+app.put('/api/wg/nodes/:id', wgAction((req, log) => wg.updateNode(store, req.params.id, req.body || {}, log)));
+app.delete('/api/wg/nodes/:id', wgAction((req, log) => wg.removeNode(store, req.params.id, log)));
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 

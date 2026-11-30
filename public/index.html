@@ -55,6 +55,11 @@
           Install history
           <span class="nav-badge" id="running-badge" hidden></span>
         </a>
+        <div class="nav-label" style="margin-top:18px">Network</div>
+        <a href="#/tunnels" data-nav="tunnels">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M8 12h8"/><path d="m13 9 3 3-3 3"/></svg>
+          WireGuard tunnels
+        </a>
       </nav>
       <div class="sidebar-foot">
         <a class="nav-ext" href="https://panel.dreamnodes.cloud" target="_blank" rel="noopener">
@@ -346,6 +351,27 @@
             </div>
             <div class="terminal mono" id="terminal" role="log" aria-live="off"></div>
           </div>
+        </div>
+      </section>
+
+      <!-- ============ TUNNELS ============ -->
+      <section id="view-tunnels" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Network</div>
+            <h1>WireGuard tunnels</h1>
+            <p class="muted">Put your nodes behind the DDoS-protected VPS. Players connect to the hub's IP; traffic goes through an encrypted tunnel to the node, and players' real IPs are kept.</p>
+          </div>
+          <button class="btn btn-primary" id="add-hub-btn" type="button">Add hub</button>
+        </header>
+        <div id="tunnels"></div>
+        <div class="card glass activity" id="wg-activity" hidden>
+          <div class="terminal-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="small" id="wg-activity-title">Activity</span>
+            <button class="btn btn-ghost btn-sm" type="button" id="wg-activity-close" style="margin-left:auto">Close</button>
+          </div>
+          <div class="terminal mono" id="wg-activity-log" style="height:auto;max-height:340px"></div>
         </div>
       </section>
 

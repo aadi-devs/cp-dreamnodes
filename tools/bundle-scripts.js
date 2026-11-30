@@ -10,6 +10,9 @@ const out = `'use strict';
 module.exports = {
   install: ${JSON.stringify(read('install-pterodactyl.sh'))},
   reporter: ${JSON.stringify(read('reporter.sh'))},
+  wgHubSetup: ${JSON.stringify(read('wg-hub-setup.sh'))},
+  wgNodeSetup: ${JSON.stringify(read('wg-node-setup.sh'))},
+  wgApply: ${JSON.stringify(read('wg-apply.sh'))},
 };
 `;
 fs.writeFileSync(path.join(root, 'lib', 'scripts.generated.js'), out);

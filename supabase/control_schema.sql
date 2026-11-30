@@ -130,3 +130,46 @@ begin
   from (select * from control.job_logs where job_id = p_id and seq > p_after order by seq limit least(p_limit, 2000)) l;
   return r;
 end $$;
+
+-- Small record store for WireGuard hubs and nodes
+create table control.kv (
+  collection text not null,
+  id text not null,
+  data jsonb not null,
+  updated_at timestamptz not null default now(),
+  primary key (collection, id)
+);
+alter table control.kv enable row level security;
+
+create or replace function public.cp_kv_put(p_secret text, p_col text, p_id text, p_data jsonb) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform control.check_secret(p_secret);
+  insert into control.kv (collection, id, data, updated_at) values (p_col, p_id, p_data, now())
+  on conflict (collection, id) do update set data = excluded.data, updated_at = now();
+end $$;
+
+create or replace function public.cp_kv_get(p_secret text, p_col text, p_id text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare r jsonb;
+begin
+  perform control.check_secret(p_secret);
+  select data into r from control.kv where collection = p_col and id = p_id;
+  return r;
+end $$;
+
+create or replace function public.cp_kv_list(p_secret text, p_col text) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare r jsonb;
+begin
+  perform control.check_secret(p_secret);
+  select coalesce(jsonb_agg(data order by id), '[]'::jsonb) into r from control.kv where collection = p_col;
+  return r;
+end $$;
+
+create or replace function public.cp_kv_delete(p_secret text, p_col text, p_id text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  perform control.check_secret(p_secret);
+  delete from control.kv where collection = p_col and id = p_id;
+end $$;
