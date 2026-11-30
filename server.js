@@ -113,6 +113,19 @@ app.post(
 
 app.use(express.json({ limit: '64kb' }));
 
+// Public health check: is the app up and can it reach its storage? (No data returned.)
+app.get('/api/health', async (_req, res) => {
+  const out = { ok: true, storage: store.kind, mode: MODE, login: Boolean(ADMIN_PASSWORD) };
+  try {
+    await store.kvList('health');
+    out.db = 'ok';
+  } catch (e) {
+    out.ok = false;
+    out.db = e.message.replace(/p_secret[^,}]*/g, '');
+  }
+  res.status(out.ok ? 200 : 503).json(out);
+});
+
 app.post(
   '/api/login',
   wrap(async (req, res) => {
