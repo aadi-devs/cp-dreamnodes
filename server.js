@@ -8,7 +8,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
-const { STEPS, newJobRecord, startInstall, checkReportToken, handleReport, publicJob, probe } = require('./lib/jobs');
+const { STEPS, newJobRecord, startInstall, followInstall, checkReportToken, handleReport, publicJob, probe } = require('./lib/jobs');
 const { parseCreds, parseInstall } = require('./lib/validate');
 const { createStore } = require('./lib/store');
 
@@ -22,6 +22,8 @@ if (!process.env.VERCEL && fs.existsSync(envPath)) {
 }
 
 const MAX_PARALLEL = Number(process.env.MAX_PARALLEL_INSTALLS) || 5;
+// push = the VPS reports to this site's public URL (Vercel). pull = this server follows the log over SSH (localhost).
+const MODE = process.env.VERCEL || process.env.PUBLIC_URL ? 'push' : 'pull';
 const store = createStore();
 
 // ---- auth ---------------------------------------------------------------------------
@@ -179,12 +181,16 @@ app.post(
     await store.create(job);
 
     // Runs SSH + upload + DNS + launch inside this request (well under a minute), then returns.
-    await startInstall(store, job, {
+    const { remote } = await startInstall(store, job, {
       creds,
       config,
       reportToken,
       reportUrl: `${publicBaseUrl(req)}/api/report/${job.id}`,
+      mode: MODE,
     });
+    if (MODE === 'pull' && remote.started) {
+      followInstall(store, job.id, creds, remote).catch((e) => console.error(`Follow ${job.id} failed:`, e));
+    }
     res.json({ id: job.id, status: job.status, error: job.error || null });
   })
 );
@@ -258,6 +264,6 @@ if (require.main === module) {
   const PORT = Number(process.env.PORT) || 3000;
   const HOST = process.env.HOST || '0.0.0.0';
   app.listen(PORT, HOST, () => {
-    console.log(`DreamNodes Control running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (storage: ${store.kind})`);
+    console.log(`DreamNodes Control running on http://${HOST === '0.0.0.0' ? 'localhost' : HOST}:${PORT} (storage: ${store.kind}, mode: ${MODE})`);
   });
 }
