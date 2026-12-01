@@ -130,12 +130,14 @@
     closeStream();
     clearInterval(historyTimer);
     if (typeof stopConsoles === 'function') stopConsoles();
+    if (typeof dgStopConsoles === 'function') dgStopConsoles();
     $$('.view').forEach((v) => (v.hidden = true));
     window.scrollTo(0, 0);
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === (view === 'job' ? 'history' : view)));
     if (view === 'job' && id) return showJob(id);
     if (view === 'history') return showHistory();
     if (view === 'tunnels') return showTunnels();
+    if (view === 'gateway') return showGateways();
     $('#view-deploy').hidden = false;
     updateSummary();
   }
@@ -710,17 +712,18 @@
     return `${Math.floor(s / 3600)}h ago`;
   }
 
+  // The activity box of whichever page is showing (tunnels and DreamGate each have one).
   function wgActivity(title, lines, state) {
-    const box = $('#wg-activity');
+    const box = $('.view:not([hidden]) .activity') || $('#wg-activity');
     box.hidden = false;
-    $('#wg-activity-title').replaceChildren(state === 'busy' ? el('span', { class: 'dot live', style: 'margin-right:8px' }) : '', title);
-    const log = $('#wg-activity-log');
+    $('.act-title', box).replaceChildren(state === 'busy' ? el('span', { class: 'dot live', style: 'margin-right:8px' }) : '', title);
+    const log = $('.act-log', box);
     log.replaceChildren(
-      ...lines.map((l) => el('div', { class: `ln ${/^ERROR/.test(l) ? 'error' : l.startsWith('→') ? 'arrow' : 'info'}` }, l))
+      ...lines.map((l) => el('div', { class: `ln ${/^(ERROR|WARNING)/.test(l) ? 'error' : l.startsWith('→') ? 'arrow' : 'info'}` }, l))
     );
     log.scrollTop = log.scrollHeight;
   }
-  $('#wg-activity-close').addEventListener('click', () => ($('#wg-activity').hidden = true));
+  $$('.act-close').forEach((b) => b.addEventListener('click', () => (b.closest('.activity').hidden = true)));
 
   async function wgRun(title, method, url, body) {
     if (wgBusy) return null;
@@ -1396,6 +1399,522 @@
   $('#add-hub-btn').addEventListener('click', () => {
     wgOpen = 'hub';
     renderTunnels();
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  });
+
+  // ---------------------------------------------------------------------------
+  // DreamGate
+  // ---------------------------------------------------------------------------
+  let dgData = { latest: '', gateways: [] };
+  const dgState = {}; // gwId -> state | { error }
+  let dgOpen = null; // 'add' | `route:<gwId>` | `edit:<gwId>:<routeKey>`
+  const dgForms = {};
+  const dgConsoles = {};
+
+  const dgKey = (r) => `${r.ip || '*'}|${r.port || '*'}|${r.host || '*'}`;
+
+  function dgStopConsoles() {
+    for (const c of Object.values(dgConsoles)) {
+      clearTimeout(c.timer);
+      c.running = false;
+    }
+  }
+
+  /** The address players type for a route, e.g. "survival.x", "2.27.157.201:25570". */
+  function dgJoinAddress(gw, st, r) {
+    const mainPort = (st && st.config && st.config.listenPort) || 25565;
+    const ip = r.ip || (gw.hubIps && gw.hubIps[0]) || gw.host;
+    if (r.host && r.host.startsWith('*.')) {
+      const ex = `anything${r.host.slice(1)}`;
+      return r.port ? `${ex}:${r.port}` : mainPort === 25565 ? ex : `${ex}:${mainPort}`;
+    }
+    if (r.host) return r.port ? (r.port === 25565 ? r.host : `${r.host}:${r.port}`) : mainPort === 25565 ? r.host : `${r.host}:${mainPort}`;
+    return r.port === 25565 ? ip : `${ip}:${r.port}`;
+  }
+  function dgJoinNote(r) {
+    if (r.host && r.port) return `only this domain on port ${r.port}${r.ip ? ` of ${r.ip}` : ''}`;
+    if (r.host) return r.ip ? `this domain, on ${r.ip}` : 'this domain, on any DreamGate port';
+    return `any domain or IP on port ${r.port}${r.ip ? ` of ${r.ip}` : ''}`;
+  }
+
+  async function showGateways() {
+    $('#view-gateway').hidden = false;
+    try {
+      wgHubs = await api('GET', '/api/wg/hubs'); // hubs can be picked as the gateway server
+    } catch {
+      /* the add form still works with a root password */
+    }
+    await loadGateways();
+  }
+
+  async function loadGateways() {
+    try {
+      dgData = await api('GET', '/api/dg/gateways');
+    } catch {
+      return;
+    }
+    if (!dgData.gateways.length && dgOpen === null) dgOpen = 'add';
+    renderGateways();
+    for (const g of dgData.gateways) refreshGateway(g.id);
+  }
+
+  async function refreshGateway(id) {
+    try {
+      const r = await fetch(`/api/dg/gateways/${id}/state`, { credentials: 'same-origin' }).then((x) => x.json());
+      dgState[id] = r.ok ? r.result : { error: r.error };
+    } catch (e) {
+      dgState[id] = { error: e.message };
+    }
+    renderGateways();
+  }
+
+  function dgKeepForm(key, build) {
+    if (!dgForms[key]) dgForms[key] = build();
+    return dgForms[key];
+  }
+  function dgCloseForm() {
+    if (dgOpen) delete dgForms[dgOpen];
+    dgOpen = null;
+    renderGateways();
+  }
+
+  // ---- add gateway ----
+  function gatewayForm() {
+    const hubs = wgHubs.length ? wgHubs : [];
+    const source = el(
+      'select',
+      { name: 'source' },
+      hubs.map((h) => el('option', { value: h.id }, `${h.name} — ${h.publicIp || h.host} (tunnel hub, no password needed)`)),
+      el('option', { value: '' }, 'Another VPS (root password)')
+    );
+    const credsRow = el(
+      'div',
+      { class: 'row row-3' },
+      wgField('IP address', wgInput('host', { class: 'mono', placeholder: '2.27.157.201' })),
+      wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' })),
+      wgField('Root password', wgPwInput('password'))
+    );
+    const syncSource = () => (credsRow.hidden = Boolean(source.value));
+    source.addEventListener('change', syncSource);
+    syncSource();
+    const f = el(
+      'form',
+      { class: 'card glass hub', novalidate: true },
+      el('div', { class: 'card-title' }, el('span', { class: 'num' }, 'GATE'), 'Add the protected VPS players connect to'),
+      el(
+        'p',
+        { class: 'muted small', style: 'margin:-8px 0 16px' },
+        'Installs DreamGate on it (Node.js + a systemd service). If DreamGate is already installed there, it is connected as it is, without any changes.'
+      ),
+      el('div', { class: 'row row-2' }, wgField('Name', wgInput('name', { value: 'DreamGate' })), wgField('Server', source)),
+      credsRow,
+      el(
+        'div',
+        { class: 'row row-2' },
+        wgField(
+          'Main player port',
+          wgInput('listenPort', { type: 'number', value: 25565, min: 1, max: 65535, class: 'mono' }),
+          'The port players use when they join with just a domain. If something on that VPS already uses 25565 (e.g. Velocity), pick another one such as 25588. You can add more ports later with port routes.'
+        ),
+        el('div')
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Add gateway'),
+        dgData.gateways.length ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: dgCloseForm }, 'Cancel') : null
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const body = v.source ? { name: v.name, hubId: v.source, listenPort: v.listenPort } : { name: v.name, host: v.host, sshPort: v.sshPort, password: v.password, listenPort: v.listenPort };
+      const r = await wgRun(`Adding gateway ${v.source ? source.selectedOptions[0].textContent.split(' — ')[0] : v.host}`, 'POST', '/api/dg/gateways', body);
+      if (r && r.ok) {
+        delete dgForms.add;
+        dgOpen = null;
+        await loadGateways();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  // ---- add / edit route ----
+  function routeForm(gw, existing) {
+    const st = dgState[gw.id] || {};
+    const ips = [...new Set([...(gw.hubIps || []), ...(st.ips || [])])];
+    const ipSel = el('select', { name: 'ip' }, el('option', { value: '' }, 'Any IP of this VPS'), ips.map((ip) => el('option', { value: ip }, ip)));
+    if (existing && existing.ip) {
+      if (!ips.includes(existing.ip)) ipSel.append(el('option', { value: existing.ip }, existing.ip));
+      ipSel.value = existing.ip;
+    }
+    const proxy = el('input', { type: 'checkbox', name: 'proxyProtocol', checked: existing ? existing.proxyProtocol : true });
+    const preview = el('div', { class: 'note mono', style: 'margin:4px 0 0' });
+    const fwHint = el('small', { class: 'hint' });
+    const f = el(
+      'form',
+      { class: 'inline-form', novalidate: true },
+      el('h3', {}, existing ? `Edit route “${existing.name}”` : `Add a route to ${gw.name}`),
+      el(
+        'p',
+        { class: 'muted small', style: 'margin:-4px 0 14px' },
+        'Match players by domain, by port, or both. Leave the domain empty to send everyone who joins on that port to this server.'
+      ),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Name', wgInput('name', { value: existing ? existing.name : '', placeholder: 'Survival' })),
+        wgField('Domain (optional)', wgInput('host', { class: 'mono', value: existing ? existing.host || '' : '', placeholder: 'survival.dreamnodes.cloud' }), 'Or *.mc.example.com for every subdomain.'),
+        wgField('Port (optional)', wgInput('port', { type: 'number', min: 1, max: 65535, class: 'mono', value: existing ? existing.port || '' : '', placeholder: 'e.g. 25570' }), fwHint)
+      ),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Players connect to IP', ipSel, 'Only matters if this VPS has more than one IP.'),
+        wgField('Send them to server', wgInput('backend', { class: 'mono', value: existing ? existing.backend : '', placeholder: '34.131.69.55:25565' }), 'The backend Minecraft server as ip:port.'),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', {}, 'Real player IP'),
+          el('span', { class: 'check', style: 'display:flex;gap:8px;align-items:center;min-height:40px' }, proxy, 'Send it to the server (PROXY protocol)'),
+          el('small', { class: 'hint' }, 'The server must have proxy-protocol: true (Paper) or haproxy-protocol = true (Velocity), or every join fails.')
+        )
+      ),
+      preview,
+      el(
+        'div',
+        { class: 'form-actions', style: 'margin-top:16px' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, existing ? 'Save route' : 'Add route'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: dgCloseForm }, 'Cancel')
+      )
+    );
+    const update = () => {
+      const v = wgFormValues(f);
+      const r = { host: v.host.trim().toLowerCase(), port: Number(v.port) || null, ip: v.ip };
+      fwHint.textContent = r.port ? `Allow TCP ${r.port} in your provider's firewall too (ufw on the VPS is opened for you).` : 'Empty = the main player port and any other port DreamGate listens on.';
+      preview.replaceChildren(
+        r.host || r.port
+          ? el('span', {}, 'Players join with  ', el('b', {}, dgJoinAddress(gw, st, r)), `  (${dgJoinNote(r)})  →  ${v.backend || 'server'}`)
+          : el('span', { class: 'muted' }, 'Fill in a domain, a port, or both.')
+      );
+    };
+    f.addEventListener('input', update);
+    f.addEventListener('change', update);
+    update();
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const body = { name: v.name, host: v.host, port: v.port, ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol };
+      if (existing) body.original = { host: existing.host, port: existing.port, ip: existing.ip };
+      const r = await wgRun(`${existing ? 'Saving' : 'Adding'} route on ${gw.name}`, 'POST', `/api/dg/gateways/${gw.id}/routes`, body);
+      if (r && r.ok) {
+        delete dgForms[dgOpen];
+        dgOpen = null;
+        if (r.result && r.result.route && r.result.route.port) toast(`Route saved — allow TCP ${r.result.route.port} in the provider firewall if it isn't already`);
+        else toast('Route saved — live now');
+        refreshGateway(gw.id);
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  async function dgAction(gw, title, method, path, body) {
+    const r = await wgRun(`${title} — ${gw.name}`, method, `/api/dg/gateways/${gw.id}${path}`, body);
+    if (r && r.ok) refreshGateway(gw.id);
+    return r;
+  }
+
+  // ---- live console ----
+  function dgConsole(gw) {
+    if (dgConsoles[gw.id]) return dgConsoles[gw.id];
+    const log = el('div', { class: 'terminal mono console-log', role: 'log' });
+    const bar = el('div', { class: 'console-bar' });
+    const c = { running: false, prev: null, since: Math.floor(Date.now() / 1000) - 300, seen: new Set(), timer: null };
+    const toggle = el('button', { class: 'btn btn-ghost btn-sm', type: 'button' }, 'Pause');
+    const line = (cls, text) => {
+      log.append(el('div', { class: `ln ${cls}` }, el('span', { class: 'ts' }, new Date().toLocaleTimeString([], { hour12: false })), text));
+      while (log.childElementCount > 1500) log.firstElementChild.remove();
+      log.scrollTop = log.scrollHeight;
+    };
+    const poll = async () => {
+      if (!c.running) return;
+      try {
+        const r = await fetch(`/api/dg/gateways/${gw.id}/state?since=${c.since}`, { credentials: 'same-origin' }).then((x) => x.json());
+        if (!r.ok) throw new Error(r.error || 'unknown error');
+        const s = r.result;
+        dgState[gw.id] = s;
+        const p = c.prev;
+        if (!p) {
+          line('info', `Connected to ${gw.name}: DreamGate ${s.version || '?'} ${s.serviceActive ? 'RUNNING' : 'STOPPED'}, ${s.routes.length} route(s), ports ${s.ports.map((x) => `${x.port}${x.state === 'listening' ? '' : ` (${x.state})`}`).join(', ') || 'none'}`);
+          if (s.config && s.config.logLevel !== 'verbose') line('warn', 'Per-player join lines are off. Turn on “Log every join” to see each player routed.');
+          if (!s.serviceActive) line('error', 'The dreamgate service is not running!');
+        } else {
+          if (p.serviceActive !== s.serviceActive) line(s.serviceActive ? 'info' : 'error', s.serviceActive ? 'DreamGate is back UP' : 'DreamGate went DOWN!');
+          for (const port of s.ports) {
+            const q = p.ports.find((x) => x.port === port.port);
+            if (!q && port.state === 'listening') line('info', `Now listening on port ${port.port}`);
+            if (port.state === 'error' && (!q || q.state !== 'error')) line('error', `Port ${port.port}: ${port.error}`);
+          }
+          for (const q of p.ports) if (!s.ports.find((x) => x.port === q.port)) line('info', `Closed port ${q.port}`);
+          if (s.stats && p.stats) {
+            const dRej = s.stats.rejected - p.stats.rejected;
+            if (dRej > 20) line('warn', `${dRej} connections rejected in the last few seconds — bots or an attack?`);
+          }
+        }
+        for (const j of s.journal) {
+          if (c.seen.has(j)) continue;
+          c.seen.add(j);
+          // "2026-12-01T22:00:34+0530 host node[123]: 2026-12-01 16:30:34 [route] …" -> "[route] …"
+          const msg = j.replace(/^\S+\s+\S+\s+\S+?:\s*/, '').replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+/, '');
+          line(/\[(error)\]|fail/i.test(msg) ? 'error' : /\[(reject|warn)\]/.test(msg) ? 'warn' : /\[route\]/.test(msg) ? 'out' : 'arrow', msg);
+        }
+        if (c.seen.size > 3000) c.seen = new Set([...c.seen].slice(-1000));
+        bar.replaceChildren(
+          el('span', { class: 'chip' }, el('span', { class: `dot ${s.serviceActive ? 'ok' : 'bad'}`, style: 'margin-right:6px' }), s.serviceActive ? 'running' : 'stopped'),
+          el('span', { class: 'chip' }, `players connected ${s.stats ? s.stats.active : '—'}`),
+          el('span', { class: 'chip' }, `joins routed ${s.stats ? s.stats.routed : '—'}`),
+          el('span', { class: 'chip' }, `rejected ${s.stats ? s.stats.rejected : '—'}`),
+          ...s.ports.map((x) => el('span', { class: 'chip', title: x.error || '' }, el('span', { class: `dot ${x.state === 'listening' ? 'ok' : 'bad'}`, style: 'margin-right:6px' }), `:${x.port}`))
+        );
+        c.prev = s;
+        c.since = s.time - 1; // journal --since is per-second; duplicates are filtered by `seen`
+      } catch (e) {
+        line('error', `Could not read the gateway: ${e.message}`);
+      }
+      if (c.running) c.timer = setTimeout(poll, 5000);
+    };
+    c.start = () => {
+      if (c.running) return;
+      c.running = true;
+      toggle.textContent = 'Pause';
+      poll();
+    };
+    c.stop = () => {
+      c.running = false;
+      clearTimeout(c.timer);
+      toggle.textContent = 'Resume';
+    };
+    toggle.addEventListener('click', () => (c.running ? c.stop() : c.start()));
+    c.el = el(
+      'div',
+      { class: 'console' },
+      el(
+        'div',
+        { class: 'terminal-head' },
+        el('span', { class: 'dot live' }),
+        el('span', { class: 'small' }, `Live console — ${gw.name} (updates every 5 s)`),
+        el('span', { style: 'margin-left:auto;display:flex;gap:8px' }, toggle, el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => log.replaceChildren() }, 'Clear'))
+      ),
+      bar,
+      log
+    );
+    c.open = false;
+    dgConsoles[gw.id] = c;
+    return c;
+  }
+
+  // ---- render ----
+  function renderGateways() {
+    const root = $('#gateways');
+    if (!root) return;
+    const parts = [];
+    if (dgOpen === 'add') parts.push(dgKeepForm('add', gatewayForm));
+    if (!dgData.gateways.length && dgOpen !== 'add') {
+      parts.push(el('div', { class: 'card glass empty' }, el('h3', {}, 'No gateway yet'), el('p', {}, 'Add your DDoS-protected VPS to install DreamGate on it.')));
+    }
+    for (const gw of dgData.gateways) {
+      const st = dgState[gw.id];
+      const ready = st && !st.error && st.installed;
+      const pill = !st
+        ? el('span', { class: 'pill' }, 'checking…')
+        : st.error
+          ? el('span', { class: 'pill failed', title: st.error }, 'unreachable')
+          : !st.installed
+            ? el('span', { class: 'pill failed' }, 'not installed')
+            : el('span', { class: `pill ${st.serviceActive ? 'success' : 'failed'}` }, st.serviceActive ? 'running' : 'stopped');
+      const mainPort = ready && st.config ? st.config.listenPort : null;
+      const verbose = ready && st.config && st.config.logLevel === 'verbose';
+
+      const rows = ready
+        ? st.routes.map((r) => {
+            const join = dgJoinAddress(gw, st, r);
+            return el(
+              'tr',
+              {},
+              el('td', {}, el('div', { style: 'font-weight:600' }, r.name)),
+              el(
+                'td',
+                {},
+                el('div', { class: 'mono', style: 'display:flex;gap:6px;align-items:center' }, join, el('button', { type: 'button', class: 'icon-btn inline', title: 'Copy', 'aria-label': `Copy ${join}`, html: ICONS.copy, onclick: () => copy(join) })),
+                el('div', { class: 'muted small' }, dgJoinNote(r))
+              ),
+              el('td', { class: 'mono' }, r.backend),
+              el('td', {}, el('span', { class: `chip${r.proxyProtocol ? ' main' : ''}` }, r.proxyProtocol ? 'real IP on' : 'off')),
+              el(
+                'td',
+                { class: 'actions' },
+                el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { dgOpen = `edit:${gw.id}:${dgKey(r)}`; renderGateways(); } }, 'Edit'),
+                el(
+                  'button',
+                  {
+                    class: 'btn btn-danger btn-sm',
+                    type: 'button',
+                    onclick: async () => {
+                      if (!confirm(`Delete route “${r.name}”?\n\nPlayers joining with ${join} stop reaching ${r.backend} right away.`)) return;
+                      const q = new URLSearchParams();
+                      for (const k of ['host', 'port', 'ip']) if (r[k]) q.set(k, r[k]);
+                      await dgAction(gw, `Deleting route ${r.name}`, 'DELETE', `/routes?${q}`);
+                    },
+                  },
+                  'Delete'
+                )
+              )
+            );
+          })
+        : [];
+
+      const editing = ready ? st.routes.find((r) => dgOpen === `edit:${gw.id}:${dgKey(r)}`) : null;
+      const con = dgConsoles[gw.id];
+
+      const card = el(
+        'div',
+        { class: 'card glass hub' },
+        el(
+          'div',
+          { class: 'hub-head' },
+          el(
+            'div',
+            {},
+            el('h2', {}, gw.name, pill),
+            el(
+              'div',
+              { class: 'hub-meta' },
+              el('span', {}, 'Server ', el('b', {}, gw.host), gw.hubName ? ` (tunnel hub ${gw.hubName})` : ''),
+              mainPort ? el('span', {}, 'Main port ', el('b', {}, String(mainPort))) : null,
+              ready && st.stats ? el('span', {}, 'Players connected ', el('b', {}, String(st.stats.active))) : null,
+              ready && st.stats ? el('span', {}, 'Joins routed ', el('b', {}, String(st.stats.routed))) : null,
+              ready ? el('span', {}, 'Version ', el('b', {}, st.version || '?')) : null
+            ),
+            ready && st.ports.length
+              ? el(
+                  'div',
+                  { class: 'chips' },
+                  st.ports.map((p) =>
+                    el('span', { class: `chip${p.state === 'listening' ? (p.main ? ' main' : '') : ' bad'}`, title: p.error || '' }, `:${p.port}${p.main ? ' · main' : ''}${p.state === 'listening' ? '' : ` · ${p.error || p.state}`}`)
+                  )
+                )
+              : null
+          ),
+          el(
+            'div',
+            { class: 'hub-actions' },
+            ready ? el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { dgOpen = `route:${gw.id}`; renderGateways(); } }, '+ Add route') : null,
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { dgState[gw.id] = null; renderGateways(); refreshGateway(gw.id); } }, 'Refresh'),
+            ready
+              ? el(
+                  'button',
+                  {
+                    class: 'btn btn-ghost btn-sm',
+                    type: 'button',
+                    onclick: () => {
+                      const c = dgConsole(gw);
+                      c.open = !c.open;
+                      if (c.open) c.start();
+                      else c.stop();
+                      renderGateways();
+                    },
+                  },
+                  con && con.open ? 'Hide console' : 'Live console'
+                )
+              : null,
+            ready
+              ? el(
+                  'button',
+                  {
+                    class: 'btn btn-ghost btn-sm',
+                    type: 'button',
+                    title: 'Restarts DreamGate: players online right now are disconnected',
+                    onclick: () => dgAction(gw, verbose ? 'Turning off join logging' : 'Turning on join logging', 'PUT', '/settings', { logLevel: verbose ? 'info' : 'verbose' }),
+                  },
+                  verbose ? 'Stop logging joins' : 'Log every join'
+                )
+              : null,
+            ready
+              ? el(
+                  'button',
+                  {
+                    class: 'btn btn-ghost btn-sm',
+                    type: 'button',
+                    onclick: () => confirm(`Restart DreamGate on ${gw.host}?\n\nEveryone connected through it is disconnected and can rejoin right away.`) && dgAction(gw, 'Restarting', 'POST', '/restart'),
+                  },
+                  'Restart'
+                )
+              : null,
+            el(
+              'button',
+              {
+                class: 'btn btn-danger btn-sm',
+                type: 'button',
+                onclick: async () => {
+                  if (!confirm(`Remove “${gw.name}” from the control panel?\n\nDreamGate keeps running on ${gw.host} with all its routes — this only stops managing it from here.`)) return;
+                  const r = await wgRun(`Removing gateway ${gw.name}`, 'DELETE', `/api/dg/gateways/${gw.id}`);
+                  if (r && r.ok) loadGateways();
+                },
+              },
+              'Remove'
+            )
+          )
+        ),
+        st && st.error ? el('p', { class: 'field-error', style: 'margin:12px 0 0' }, `Could not read the gateway: ${st.error}`) : null,
+        st && !st.error && !st.installed
+          ? el('div', { class: 'note', style: 'margin:14px 0 0' }, 'DreamGate is not installed on this server any more. Remove the gateway here and add it again to reinstall it.')
+          : null,
+        ready && st.apiError ? el('p', { class: 'field-error', style: 'margin:12px 0 0' }, st.apiError) : null,
+        ready && st.updateAvailable
+          ? el(
+              'div',
+              { class: 'note', style: 'margin:14px 0 0;display:flex;gap:12px;align-items:center;flex-wrap:wrap' },
+              el('span', {}, `DreamGate ${st.latest} is available (this server runs ${st.version || 'an older version'}). Updating keeps all routes and settings; it restarts DreamGate, so players online are disconnected and can rejoin right away.`),
+              el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => dgAction(gw, `Updating to DreamGate ${st.latest}`, 'POST', '/update') }, `Update to ${st.latest}`)
+            )
+          : null,
+        ready && st.routes.length
+          ? el(
+              'table',
+              { class: 'nodes' },
+              el('thead', {}, el('tr', {}, ['Route', 'Players join with', 'Goes to server', 'Real player IP', ''].map((h) => el('th', {}, h)))),
+              el('tbody', {}, rows)
+            )
+          : ready
+            ? el('p', { class: 'muted small', style: 'margin:16px 0 0' }, 'No routes yet. Add your first server with “+ Add route”.')
+            : null,
+        ready && st.routes.some((r) => r.port)
+          ? el(
+              'div',
+              { class: 'note', style: 'margin:14px 0 0' },
+              `Every route port must also be allowed (TCP) in the provider's firewall in front of ${gw.host}. If a port shows as listening here but players time out, that firewall is blocking it.`
+            )
+          : null,
+        dgOpen === `route:${gw.id}` ? dgKeepForm(`route:${gw.id}`, () => routeForm(gw)) : null,
+        editing ? dgKeepForm(dgOpen, () => routeForm(gw, editing)) : null,
+        con && con.open ? con.el : null
+      );
+      parts.push(card);
+    }
+    root.replaceChildren(...parts);
+  }
+
+  $('#add-gateway-btn').addEventListener('click', async () => {
+    if (!wgHubs.length) {
+      try {
+        wgHubs = await api('GET', '/api/wg/hubs');
+      } catch {
+        /* the form still works with a root password */
+      }
+    }
+    delete dgForms.add;
+    dgOpen = 'add';
+    renderGateways();
     window.scrollTo({ top: 0, behavior: 'smooth' });
   });
 

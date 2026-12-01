@@ -60,6 +60,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M8 12h8"/><path d="m13 9 3 3-3 3"/></svg>
           WireGuard tunnels
         </a>
+        <a href="#/gateway" data-nav="gateway">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V9l9-6 9 6v12"/><path d="M9 21v-6h6v6"/><path d="M3 13h4"/><path d="M17 13h4"/></svg>
+          DreamGate
+        </a>
       </nav>
       <div class="sidebar-foot">
         <a class="nav-ext" href="https://panel.dreamnodes.cloud" target="_blank" rel="noopener">
@@ -368,10 +372,31 @@
         <div class="card glass activity" id="wg-activity" hidden>
           <div class="terminal-head">
             <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span class="small" id="wg-activity-title">Activity</span>
-            <button class="btn btn-ghost btn-sm" type="button" id="wg-activity-close" style="margin-left:auto">Close</button>
+            <span class="small act-title" id="wg-activity-title">Activity</span>
+            <button class="btn btn-ghost btn-sm act-close" type="button" id="wg-activity-close" style="margin-left:auto">Close</button>
           </div>
-          <div class="terminal mono" id="wg-activity-log" style="height:auto;max-height:340px"></div>
+          <div class="terminal mono act-log" id="wg-activity-log" style="height:auto;max-height:340px"></div>
+        </div>
+      </section>
+
+      <!-- ============ DREAMGATE ============ -->
+      <section id="view-gateway" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Network</div>
+            <h1>DreamGate</h1>
+            <p class="muted">One protected IP in front of all your Minecraft servers. Players join on a domain or a port, and DreamGate sends them to the right server with their real IP. Changes apply instantly, without restarting anything.</p>
+          </div>
+          <button class="btn btn-primary" id="add-gateway-btn" type="button">Add gateway</button>
+        </header>
+        <div id="gateways"></div>
+        <div class="card glass activity" hidden>
+          <div class="terminal-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="small act-title">Activity</span>
+            <button class="btn btn-ghost btn-sm act-close" type="button" style="margin-left:auto">Close</button>
+          </div>
+          <div class="terminal mono act-log" style="height:auto;max-height:340px"></div>
         </div>
       </section>
 

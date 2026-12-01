@@ -1,0 +1,10 @@
+{
+  "listenHost": "0.0.0.0",
+  "listenPort": 25565,
+  "routesFile": "./routes.json",
+  "adminHost": "127.0.0.1",
+  "adminPort": 8090,
+  "adminToken": "CHANGE_ME_run_npm_run_gen-token",
+  "kickMessage": "This server address is not set up here.",
+  "logLevel": "info"
+}

@@ -12,6 +12,7 @@ const { STEPS, newJobRecord, startInstall, followInstall, checkReportToken, hand
 const { parseCreds, parseInstall } = require('./lib/validate');
 const { createStore } = require('./lib/store');
 const wg = require('./lib/wireguard');
+const dg = require('./lib/dreamgate');
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -331,6 +332,18 @@ app.get('/api/wg/hubs/:id/status', wgAction((req) => wg.hubStatus(store, req.par
 app.post('/api/wg/nodes', wgAction((req, log) => wg.addNode(store, req.body || {}, log)));
 app.put('/api/wg/nodes/:id', wgAction((req, log) => wg.updateNode(store, req.params.id, req.body || {}, log)));
 app.delete('/api/wg/nodes/:id', wgAction((req, log) => wg.removeNode(store, req.params.id, log)));
+
+// ---- DreamGate (Minecraft gateway: route players by domain / port / IP) ----
+// Same live-log mechanism as the tunnels (x-op-id + /api/wg/ops/:id).
+app.get('/api/dg/gateways', wrap(async (_req, res) => res.json(await dg.listGateways(store))));
+app.post('/api/dg/gateways', wgAction((req, log) => dg.addGateway(store, req.body || {}, log)));
+app.delete('/api/dg/gateways/:id', wgAction((req, log) => dg.removeGateway(store, req.params.id, log)));
+app.get('/api/dg/gateways/:id/state', wgAction((req) => dg.gatewayState(store, req.params.id, req.query.since)));
+app.post('/api/dg/gateways/:id/routes', wgAction((req, log) => dg.saveRoute(store, req.params.id, req.body || {}, log)));
+app.delete('/api/dg/gateways/:id/routes', wgAction((req, log) => dg.deleteRoute(store, req.params.id, req.query || {}, log)));
+app.post('/api/dg/gateways/:id/update', wgAction((req, log) => dg.updateGateway(store, req.params.id, log)));
+app.post('/api/dg/gateways/:id/restart', wgAction((req, log) => dg.restartGateway(store, req.params.id, log)));
+app.put('/api/dg/gateways/:id/settings', wgAction((req, log) => dg.updateSettings(store, req.params.id, req.body || {}, log)));
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 

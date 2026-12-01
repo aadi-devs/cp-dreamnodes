@@ -18,6 +18,15 @@ What it does:
 
 While it runs you see each step and the live installer output.
 
+**DreamGate (Network → DreamGate).** One protected VPS in front of all your Minecraft servers. DreamGate (in [`dreamgate/`](dreamgate/)) reads which domain, port and IP a player joined with, and forwards them to the right backend server with their real IP (PROXY protocol). From the page you can:
+
+- **Add a gateway:** pick an existing WireGuard tunnel hub (uses its stored key, so no password is needed) or enter a VPS IP and root password. DreamGate is installed if it's missing, or connected as it is if it's already there.
+- **Manage routes:** domain, port, front IP, or any combination → `ip:port` of the backend. Each route shows the exact address players type. Saving applies instantly. A new port opens by itself, and `ufw` is opened for it if active.
+- **Watch it live:** players connected, joins routed and rejected, per-port status (a port taken by another program shows up red), and the service log. "Log every join" turns on a line per player.
+- **Update DreamGate** with one button when the panel ships a newer version. Config and routes are kept.
+
+Everything goes over SSH. DreamGate's admin API stays bound to `127.0.0.1` on the server and its token never leaves it.
+
 ### Cloudflare token
 
 In Cloudflare go to My Profile → API Tokens → Create Token → "Edit zone DNS" template, and allow it for your zone. The token needs **Zone → DNS → Edit** and **Zone → Zone → Read**. It is used once per install and never saved.
@@ -132,11 +141,13 @@ lib/store.js                    Supabase or local-file job storage
 lib/ssh.js, lib/cloudflare.js   SSH and Cloudflare DNS helpers
 lib/validate.js                 Form validation
 lib/wireguard.js                WireGuard hub/node setup, forwarding rules, status
+lib/dreamgate.js                DreamGate install/update, routes and live state over SSH
+dreamgate/                      DreamGate itself (the gateway app, its installer and tests)
 lib/secretbox.js                Encryption for stored SSH keys
 scripts/wg-*.sh                 WireGuard hub setup, node setup and apply scripts
 scripts/install-pterodactyl.sh  The installer that runs on the VPS
 scripts/reporter.sh             Sends installer output back to the site
-lib/scripts.generated.js        The two scripts bundled for serverless (`npm run build`)
+lib/scripts.generated.js        Scripts + DreamGate bundled for serverless (`npm run build` after editing scripts/ or dreamgate/)
 supabase/control_schema.sql     Database schema and functions
 public/                         Web UI
 ```

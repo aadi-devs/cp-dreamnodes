@@ -1,0 +1,8 @@
+{
+  "default": null,
+  "routes": [
+    { "name": "Survival", "host": "survival.dreamnodes.cloud", "backend": "34.131.69.55:25565", "proxyProtocol": true },
+    { "name": "Skyblock",  "host": "skyblock.dreamnodes.cloud", "backend": "34.131.69.55:25566", "proxyProtocol": true },
+    { "name": "All MC",     "host": "*.mc.dreamnodes.cloud",     "backend": "34.131.69.55:25565", "proxyProtocol": true }
+  ]
+}
