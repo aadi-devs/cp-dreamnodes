@@ -77,7 +77,7 @@ RestartSec=3
 # allow binding low ports without full root
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 NoNewPrivileges=true
-LimitNOFILE=65536
+LimitNOFILE=1048576
 
 [Install]
 WantedBy=multi-user.target

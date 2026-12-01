@@ -27,6 +27,7 @@ mitigation far better, and it preserves each player's real IP with PROXY protoco
 ## What it does
 
 - **Routes by domain.** `survival.x` → backend A, `skyblock.x` → backend B. One listen port, many backends. Supports `*.mc.x` wildcards and a default backend.
+- **Port ranges, same port.** One route like `25500-40000 → node IP` sends every port to the same port on the node — built for hosting many customer servers.
 - **Routes by port (and IP).** `front-ip:25570` → backend A, `front-ip:25571` → backend B. Ports open automatically when you add a route and close when you remove it. A route can also match which front IP the player used, for VPSes with several IPs.
 - **Preserves player IPs** with PROXY protocol v2 (per route). Backends see the real player, so bans, geo and anti-abuse keep working.
 - **Independent backends.** The front only forwards; if it dies, backends keep running. If a backend is down, the player gets a clean "offline" kick instead of a hang.
@@ -101,6 +102,35 @@ domain. So `25570 + survival.x` beats `25570` alone, which beats a domain-only `
 and `ufw` if it's on (`ufw allow 25570/tcp`). DreamGate can't do that part for you.
 
 The admin API port (8090) can't be used as a player port.
+
+## Hosting: every port to the same port
+
+For a hosting node, one route covers every customer server. Anyone joining
+`<front IP>:25585` reaches `node:25585`, anyone joining `:36076` reaches `node:36076`:
+
+```bash
+curl -X POST http://127.0.0.1:8090/api/routes -H "Authorization: Bearer <token>" \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"Node 1","port":"25500-40000","backend":"34.131.69.55","mode":"any","proxyProtocol":false}'
+```
+
+- **`port`** can be a range (up to 20,000 ports per route, 30,000 in total). DreamGate opens
+  every port in it — about 1 s and ~95 MB for 14,500 ports.
+- **`backend` without a port** means "the same port the player joined on".
+- **`"mode": "any"`** also forwards non-Minecraft TCP on those ports (Dynmap/BlueMap web maps,
+  Votifier, plugin APIs) as plain TCP. Minecraft connections still get kick messages and
+  domain routing. **UDP is not forwarded** (Simple Voice Chat, Geyser/Bedrock).
+- **`proxyProtocol`** on a range applies to *every* Minecraft server in it: each must have
+  `proxy-protocol: true`, or it can't be joined. Raw TCP never gets a PROXY header.
+- Priority: an exact port route beats a domain route, which beats a range. So you can still
+  give `survival.dreamnodes.cloud` its own server, or carve single ports out of the range.
+- Ports another program holds (e.g. Velocity on 25565) are reported as busy and retried
+  every minute.
+- Linux picks ports for its own outgoing connections from 32768–60999 by default. If your
+  range overlaps that, move it above the range so the two don't collide (the DreamNodes
+  control panel does this for you when you save the route):
+  `echo "net.ipv4.ip_local_port_range = 40001 65000" > /etc/sysctl.d/99-dreamgate.conf && sysctl -p /etc/sysctl.d/99-dreamgate.conf`
+- Big ranges need a high open-file limit: the service uses `LimitNOFILE=1048576`.
 
 ## DNS
 

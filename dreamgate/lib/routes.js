@@ -1,30 +1,39 @@
 'use strict';
 // Route table. A route matches a player by any combination of:
 //   ip    – the front-VPS IP the player connected to   (optional)
-//   port  – the front-VPS port the player connected to (optional)
+//   port  – the front-VPS port the player connected to: 25570, or a range "25500-40000" (optional)
 //   host  – the domain typed in Minecraft, "*.x" wildcards allowed (optional)
 // At least one must be set. The most specific matching route wins:
-//   port (+16) > ip (+8) > exact host (+4) > wildcard host (+2) > any host (0)
-// so "2.27.157.201:25570 → server X" beats a domain-only route for the same player.
-// Loaded from a JSON file and hot-reloaded when it changes — no restart needed.
+//   single port (+16) > ip (+8) > exact host (+4) > wildcard host (+2) > port range (+1) > any (0)
+// So an exact port route beats everything, a domain route beats a port range, and a port
+// range catches everything else on its ports.
 //
-// routes.json shape:
-// {
-//   "default": null,
-//   "routes": [
-//     { "name": "Survival", "host": "survival.dreamnodes.cloud", "backend": "34.131.69.55:25565", "proxyProtocol": true },
-//     { "name": "Skyblock", "port": 25570, "backend": "34.131.69.55:25566", "proxyProtocol": true },
-//     { "name": "VIP",      "ip": "2.27.157.202", "port": 25565, "backend": "34.131.69.55:25567" }
-//   ]
-// }
+// backend: "ip:port", or just "ip" (or "ip:*") = the SAME port the player joined on.
+//   { "port": "25500-40000", "backend": "34.131.69.55" }  -> :25585 goes to 34.131.69.55:25585
+//
+// mode: "minecraft" (default) — only Minecraft Java connections; others are dropped.
+//       "any" — Minecraft connections are handled as above (kick messages, PROXY header,
+//       domain routing), and anything else (web maps, Votifier, plugin APIs…) is forwarded
+//       as plain TCP. Hostless routes only (other protocols carry no Minecraft domain).
+//
+// Loaded from a JSON file and hot-reloaded when it changes — no restart needed.
 
 const fs = require('fs');
 const path = require('path');
 const { EventEmitter } = require('events');
 
+const MAX_RANGE = 20000; // ports in one route
+const MAX_LISTEN = 30000; // ports the gateway will open in total
+
+/** "ip:port" -> {host, port}; "ip" / "ip:*" -> {host, port: null} (same port as joined). */
 function parseBackend(s) {
-  const m = String(s || '').trim().match(/^\[?([0-9a-fA-F:.]+)\]?:(\d{1,5})$/);
+  const str = String(s || '').trim();
+  let m = str.match(/^\[?([0-9a-fA-F:.]+?)\]?:(\d{1,5}|\*)$/);
+  if (!m && /^[0-9.]+$/.test(str)) m = [str, str, '*']; // bare IPv4
+  if (!m && /^\[[0-9a-fA-F:]+\]$/.test(str)) m = [str, str.slice(1, -1), '*']; // bare [IPv6]
   if (!m) return null;
+  if (!require('net').isIP(m[1])) return null;
+  if (m[2] === '*') return { host: m[1], port: null };
   const port = Number(m[2]);
   if (port < 1 || port > 65535) return null;
   return { host: m[1], port };
@@ -40,21 +49,49 @@ function normIp(ip) {
   return s.startsWith('::ffff:') ? s.slice(7) : s;
 }
 
-function normPort(p) {
+/** 25570 | "25570" | "25500-40000" -> {from,to}; empty -> null; invalid -> NaN. */
+function normPorts(p) {
   if (p === undefined || p === null || p === '' || p === '*') return null;
-  const n = Number(p);
-  return Number.isInteger(n) && n >= 1 && n <= 65535 ? n : NaN;
+  const m = String(p).trim().match(/^(\d{1,5})(?:\s*[-–:]\s*(\d{1,5}))?$/);
+  if (!m) return NaN;
+  const from = Number(m[1]);
+  const to = m[2] ? Number(m[2]) : from;
+  if (from < 1 || to > 65535 || from > to || to - from + 1 > MAX_RANGE) return NaN;
+  return { from, to };
+}
+const portText = (pr) => (!pr ? '' : pr.from === pr.to ? String(pr.from) : `${pr.from}-${pr.to}`);
+/** Kept for callers that want a single port: number, null, or NaN. */
+function normPort(p) {
+  const pr = normPorts(p);
+  if (pr === null || Number.isNaN(pr)) return pr;
+  return pr.from === pr.to ? pr.from : NaN;
 }
 
 /** Identity of a route: two routes with the same key replace each other. */
 function routeKey(r) {
-  return `${normIp(r.ip) || '*'}|${normPort(r.port) || '*'}|${normHost(r.host) || '*'}`;
+  const pr = normPorts(r.port);
+  return `${normIp(r.ip) || '*'}|${(pr && !Number.isNaN(pr) && portText(pr)) || '*'}|${normHost(r.host) || '*'}`;
 }
 
 /** Human label for where a route listens, e.g. "2.27.157.201:25570 survival.x". */
 function describeMatch(r) {
-  const where = r.port ? `${r.ip || '*'}:${r.port}` : r.ip ? `${r.ip}:*` : '';
+  const pr = r.ports || normPorts(r.port);
+  const pt = pr && !Number.isNaN(pr) ? portText(pr) : '';
+  const where = pt ? `${r.ip || '*'}:${pt}` : r.ip ? `${r.ip}:*` : '';
   return [where, r.host].filter(Boolean).join(' ') || '(any)';
+}
+
+/** [25500,25501,25502,25600] -> "25500-25502, 25600" */
+function compressPorts(list) {
+  const s = [...list].sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < s.length; i++) {
+    let j = i;
+    while (j + 1 < s.length && s[j + 1] === s[j] + 1) j++;
+    out.push(i === j ? String(s[i]) : `${s[i]}-${s[j]}`);
+    i = j;
+  }
+  return out.join(', ');
 }
 
 class RouteTable extends EventEmitter {
@@ -87,27 +124,43 @@ class RouteTable extends EventEmitter {
       const backend = parseBackend(r.backend);
       const host = normHost(r.host);
       const ip = normIp(r.ip);
-      const port = normPort(r.port);
-      const label = r.name || host || describeMatch({ ip, port });
+      const ports = normPorts(r.port);
+      const mode = r.mode === 'any' ? 'any' : 'minecraft';
+      const label = r.name || host || describeMatch({ ip, ports: Number.isNaN(ports) ? null : ports });
       if (!backend) {
         this.emit('warn', `route "${label}" has a bad backend "${r.backend}" — skipped`);
         continue;
       }
-      if (Number.isNaN(port)) {
+      if (Number.isNaN(ports)) {
         this.emit('warn', `route "${label}" has a bad port "${r.port}" — skipped`);
         continue;
       }
-      if (!host && !ip && !port) {
+      if (!host && !ip && !ports) {
         this.emit('warn', `route "${label}" has no host, ip or port to match — skipped`);
         continue;
       }
-      const route = { name: label, host, ip, port, backend, proxyProtocol: Boolean(r.proxyProtocol) };
+      if (mode === 'any' && host) {
+        this.emit('warn', `route "${label}" is mode "any" but matches a domain — only Minecraft carries a domain; skipped`);
+        continue;
+      }
+      const isRange = ports && ports.to > ports.from;
+      const route = {
+        name: label,
+        host,
+        ip,
+        ports,
+        port: ports && !isRange ? ports.from : null, // single port (kept for older callers)
+        backend,
+        proxyProtocol: Boolean(r.proxyProtocol),
+        mode,
+      };
       route.wildSuffix = host.startsWith('*.') ? host.slice(1) : null; // "*.x" -> ".x"
-      route.score = (port ? 16 : 0) + (ip ? 8 : 0) + (host ? (route.wildSuffix ? 2 : 4) : 0);
+      route.score = (ports ? (isRange ? 1 : 16) : 0) + (ip ? 8 : 0) + (host ? (route.wildSuffix ? 2 : 4) : 0);
       routes.push(route);
     }
-    // most specific first; among wildcards, the longer suffix first
-    routes.sort((a, b) => b.score - a.score || (b.wildSuffix || '').length - (a.wildSuffix || '').length);
+    // most specific first; among wildcards the longer suffix first; among ranges the narrower first
+    const width = (r) => (r.ports ? r.ports.to - r.ports.from : 65535);
+    routes.sort((a, b) => b.score - a.score || (b.wildSuffix || '').length - (a.wildSuffix || '').length || width(a) - width(b));
 
     // default backend: a host naming one of the routes, or a literal ip:port
     let def = null;
@@ -115,13 +168,14 @@ class RouteTable extends EventEmitter {
       def = routes.find((r) => r.host && r.host === normHost(data.default)) || null;
       if (!def) {
         const b = parseBackend(data.default);
-        if (b) def = { name: 'default', host: '', ip: '', port: null, backend: b, proxyProtocol: Boolean(data.defaultProxyProtocol) };
+        if (b && b.port) def = { name: 'default', host: '', ip: '', ports: null, port: null, backend: b, proxyProtocol: Boolean(data.defaultProxyProtocol), mode: 'minecraft' };
       }
     }
     this.routes = routes;
     this.default = def;
     this.raw = { ...data, routes: list };
-    this.emit('reload', { count: routes.length, hasDefault: Boolean(def), ports: this.listenPorts() });
+    const ports = this.listenPorts();
+    this.emit('reload', { count: routes.length, hasDefault: Boolean(def), ports: ports.length });
   }
 
   _watch() {
@@ -138,29 +192,37 @@ class RouteTable extends EventEmitter {
 
   /**
    * Find the route for a player.
-   * @param hostname   domain from the handshake ('' for legacy pings)
+   * @param hostname   domain from the handshake ('' for legacy pings / non-Minecraft)
    * @param listenPort front port the player connected to (optional)
    * @param listenIp   front IP the player connected to (optional)
+   * @param opts.hostless  only consider routes that don't match a domain (for raw TCP)
    */
-  lookup(hostname, listenPort, listenIp) {
+  lookup(hostname, listenPort, listenIp, opts = {}) {
     const h = normHost(hostname);
     const ip = normIp(listenIp);
     for (const r of this.routes) {
-      if (r.port && r.port !== listenPort) continue;
+      if (r.ports && !(listenPort >= r.ports.from && listenPort <= r.ports.to)) continue;
       if (r.ip && r.ip !== ip) continue;
       if (r.host) {
+        if (opts.hostless) continue;
         if (r.wildSuffix) {
           if (!h.endsWith(r.wildSuffix)) continue;
         } else if (r.host !== h) continue;
       }
       return r;
     }
-    return this.default;
+    return opts.hostless ? null : this.default;
   }
 
-  /** Ports that routes ask the gateway to listen on. */
+  /** Every port routes ask the gateway to listen on (ranges expanded, capped). */
   listenPorts() {
-    return [...new Set(this.routes.filter((r) => r.port).map((r) => r.port))].sort((a, b) => a - b);
+    const set = new Set();
+    for (const r of this.routes) {
+      if (!r.ports) continue;
+      for (let p = r.ports.from; p <= r.ports.to && set.size < MAX_LISTEN; p++) set.add(p);
+    }
+    if (set.size >= MAX_LISTEN) this.emit('warn', `routes ask for more than ${MAX_LISTEN} ports — only the first ${MAX_LISTEN} are opened`);
+    return [...set].sort((a, b) => a - b);
   }
 
   list() {
@@ -172,4 +234,17 @@ class RouteTable extends EventEmitter {
   }
 }
 
-module.exports = { RouteTable, parseBackend, normHost, normIp, normPort, routeKey, describeMatch };
+module.exports = {
+  RouteTable,
+  parseBackend,
+  normHost,
+  normIp,
+  normPort,
+  normPorts,
+  portText,
+  routeKey,
+  describeMatch,
+  compressPorts,
+  MAX_RANGE,
+  MAX_LISTEN,
+};

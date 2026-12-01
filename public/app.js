@@ -1420,22 +1420,31 @@
     }
   }
 
-  /** The address players type for a route, e.g. "survival.x", "2.27.157.201:25570". */
+  const dgIsRange = (p) => typeof p === 'string' && /\d-\d/.test(p);
+  const dgPortLabel = (p) => String(p).replace('-', '–');
+  /** The address players type for a route, e.g. "survival.x", "2.27.157.201:25570", "…:25500–40000". */
   function dgJoinAddress(gw, st, r) {
     const mainPort = (st && st.config && st.config.listenPort) || 25565;
     const ip = r.ip || (gw.hubIps && gw.hubIps[0]) || gw.host;
-    if (r.host && r.host.startsWith('*.')) {
-      const ex = `anything${r.host.slice(1)}`;
-      return r.port ? `${ex}:${r.port}` : mainPort === 25565 ? ex : `${ex}:${mainPort}`;
-    }
-    if (r.host) return r.port ? (r.port === 25565 ? r.host : `${r.host}:${r.port}`) : mainPort === 25565 ? r.host : `${r.host}:${mainPort}`;
-    return r.port === 25565 ? ip : `${ip}:${r.port}`;
+    const withPort = (h) => (r.port ? (r.port === 25565 ? h : `${h}:${dgPortLabel(r.port)}`) : mainPort === 25565 ? h : `${h}:${mainPort}`);
+    if (r.host && r.host.startsWith('*.')) return withPort(`anything${r.host.slice(1)}`);
+    if (r.host) return withPort(r.host);
+    return withPort(ip);
   }
   function dgJoinNote(r) {
-    if (r.host && r.port) return `only this domain on port ${r.port}${r.ip ? ` of ${r.ip}` : ''}`;
+    const of = r.ip ? ` of ${r.ip}` : '';
+    const tcp = r.mode === 'any' ? '; other TCP (web maps, Votifier…) too' : '';
+    if (r.host && r.port) return `only this domain on ${dgIsRange(r.port) ? 'these ports' : `port ${r.port}`}${of}`;
     if (r.host) return r.ip ? `this domain, on ${r.ip}` : 'this domain, on any DreamGate port';
-    return `any domain or IP on port ${r.port}${r.ip ? ` of ${r.ip}` : ''}`;
+    if (dgIsRange(r.port)) return `any port in the range${of}${r.samePort ? ' → the same port on the server' : ''}${tcp}`;
+    return `any domain or IP on port ${r.port}${of}${tcp}`;
   }
+  /** Ports from the form: "25570" -> 25570, "25500 - 40000" -> "25500-40000". */
+  function dgParsePort(v) {
+    const t = String(v || '').replace(/\s/g, '').replace('–', '-');
+    return /^\d+$/.test(t) ? Number(t) : t || null;
+  }
+  const dgSamePort = (backend) => /^[0-9.]+$/.test(String(backend || '').trim());
 
   async function showGateways() {
     $('#view-gateway').hidden = false;
@@ -1549,6 +1558,16 @@
       ipSel.value = existing.ip;
     }
     const proxy = el('input', { type: 'checkbox', name: 'proxyProtocol', checked: existing ? existing.proxyProtocol : true });
+    const proxyHint = el('small', { class: 'hint' });
+    let proxyTouched = Boolean(existing);
+    proxy.addEventListener('change', () => (proxyTouched = true));
+    const modeSel = el(
+      'select',
+      { name: 'mode' },
+      el('option', { value: 'minecraft' }, 'Minecraft only'),
+      el('option', { value: 'any' }, 'Minecraft + any other TCP (web maps, Votifier, plugin APIs)')
+    );
+    modeSel.value = existing && existing.mode === 'any' ? 'any' : 'minecraft';
     const preview = el('div', { class: 'note mono', style: 'margin:4px 0 0' });
     const fwHint = el('small', { class: 'hint' });
     const f = el(
@@ -1565,20 +1584,26 @@
         { class: 'row row-3' },
         wgField('Name', wgInput('name', { value: existing ? existing.name : '', placeholder: 'Survival' })),
         wgField('Domain (optional)', wgInput('host', { class: 'mono', value: existing ? existing.host || '' : '', placeholder: 'survival.dreamnodes.cloud' }), 'Or *.mc.example.com for every subdomain.'),
-        wgField('Port (optional)', wgInput('port', { type: 'number', min: 1, max: 65535, class: 'mono', value: existing ? existing.port || '' : '', placeholder: 'e.g. 25570' }), fwHint)
+        wgField('Port or range (optional)', wgInput('port', { class: 'mono', inputmode: 'numeric', value: existing ? existing.port || '' : '', placeholder: '25570 or 25500-40000' }), fwHint)
       ),
       el(
         'div',
         { class: 'row row-3' },
         wgField('Players connect to IP', ipSel, 'Only matters if this VPS has more than one IP.'),
-        wgField('Send them to server', wgInput('backend', { class: 'mono', value: existing ? existing.backend : '', placeholder: '34.131.69.55:25565' }), 'The backend Minecraft server as ip:port.'),
+        wgField('Send them to server', wgInput('backend', { class: 'mono', value: existing ? existing.backend : '', placeholder: '34.131.69.55:25565 or 34.131.69.55' }), 'ip:port — or just the IP to send each player to the same port they joined on.'),
         el(
           'label',
           { class: 'field' },
           el('span', {}, 'Real player IP'),
           el('span', { class: 'check', style: 'display:flex;gap:8px;align-items:center;min-height:40px' }, proxy, 'Send it to the server (PROXY protocol)'),
-          el('small', { class: 'hint' }, 'The server must have proxy-protocol: true (Paper) or haproxy-protocol = true (Velocity), or every join fails.')
+          proxyHint
         )
+      ),
+      el(
+        'div',
+        { class: 'row row-2' },
+        wgField('Traffic', modeSel, 'For a whole hosting port range, pick the second option so customers\' web maps, Votifier and plugin ports work too. UDP (voice chat, Bedrock) is not forwarded.'),
+        el('div')
       ),
       preview,
       el(
@@ -1590,12 +1615,22 @@
     );
     const update = () => {
       const v = wgFormValues(f);
-      const r = { host: v.host.trim().toLowerCase(), port: Number(v.port) || null, ip: v.ip };
-      fwHint.textContent = r.port ? `Allow TCP ${r.port} in your provider's firewall too (ufw on the VPS is opened for you).` : 'Empty = the main player port and any other port DreamGate listens on.';
+      const port = dgParsePort(v.port);
+      const range = dgIsRange(port);
+      // a range defaults to OFF: one customer server without proxy-protocol would be unjoinable
+      if (!proxyTouched) proxy.checked = !range;
+      const r = { host: v.host.trim().toLowerCase(), port, ip: v.ip, mode: v.mode, samePort: dgSamePort(v.backend) };
+      fwHint.textContent = port
+        ? `Allow TCP ${dgPortLabel(port)} in your provider's firewall too (ufw on the VPS is opened for you).`
+        : 'Empty = the main player port and any other port DreamGate listens on.';
+      proxyHint.textContent = range
+        ? 'Every Minecraft server in this range must have proxy-protocol: true (Paper) — any that doesn\'t can\'t be joined. Turn this off to skip it (servers then see the gateway IP).'
+        : 'The server must have proxy-protocol: true (Paper) or haproxy-protocol = true (Velocity), or every join fails.';
+      const to = r.samePort ? `${v.backend.trim()}, same port` : v.backend || 'server';
       preview.replaceChildren(
         r.host || r.port
-          ? el('span', {}, 'Players join with  ', el('b', {}, dgJoinAddress(gw, st, r)), `  (${dgJoinNote(r)})  →  ${v.backend || 'server'}`)
-          : el('span', { class: 'muted' }, 'Fill in a domain, a port, or both.')
+          ? el('span', {}, 'Players join with  ', el('b', {}, dgJoinAddress(gw, st, r)), `  (${dgJoinNote(r)})  →  ${to}`)
+          : el('span', { class: 'muted' }, 'Fill in a domain, a port or range, or both.')
       );
     };
     f.addEventListener('input', update);
@@ -1604,13 +1639,13 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const body = { name: v.name, host: v.host, port: v.port, ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol };
+      const body = { name: v.name, host: v.host, port: dgParsePort(v.port), ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol, mode: v.mode };
       if (existing) body.original = { host: existing.host, port: existing.port, ip: existing.ip };
       const r = await wgRun(`${existing ? 'Saving' : 'Adding'} route on ${gw.name}`, 'POST', `/api/dg/gateways/${gw.id}/routes`, body);
       if (r && r.ok) {
         delete dgForms[dgOpen];
         dgOpen = null;
-        if (r.result && r.result.route && r.result.route.port) toast(`Route saved — allow TCP ${r.result.route.port} in the provider firewall if it isn't already`);
+        if (r.result && r.result.route && r.result.route.port) toast(`Route saved — allow TCP ${dgPortLabel(r.result.route.port)} in the provider firewall if it isn't already`);
         else toast('Route saved — live now');
         refreshGateway(gw.id);
       } else if (r && r.fields) markErrors(f, r.fields);
@@ -1622,6 +1657,17 @@
     const r = await wgRun(`${title} — ${gw.name}`, method, `/api/dg/gateways/${gw.id}${path}`, body);
     if (r && r.ok) refreshGateway(gw.id);
     return r;
+  }
+
+  function dgTotals(s) {
+    if (s.portTotals) return s.portTotals;
+    const t = { listening: 0, error: 0 };
+    for (const x of s.ports || []) t[x.state] = (t[x.state] || 0) + (x.count || 1);
+    return t;
+  }
+  function dgPortsText(s) {
+    const t = dgTotals(s);
+    return `${t.listening} port(s) listening${t.error ? `, ${t.error} busy` : ''}`;
   }
 
   // ---- live console ----
@@ -1645,17 +1691,17 @@
         dgState[gw.id] = s;
         const p = c.prev;
         if (!p) {
-          line('info', `Connected to ${gw.name}: DreamGate ${s.version || '?'} ${s.serviceActive ? 'RUNNING' : 'STOPPED'}, ${s.routes.length} route(s), ports ${s.ports.map((x) => `${x.port}${x.state === 'listening' ? '' : ` (${x.state})`}`).join(', ') || 'none'}`);
+          line('info', `Connected to ${gw.name}: DreamGate ${s.version || '?'} ${s.serviceActive ? 'RUNNING' : 'STOPPED'}, ${s.routes.length} route(s), ${dgPortsText(s)}`);
+          const busy = s.ports.filter((x) => x.state === 'error');
+          if (busy.length) line('error', `${busy.length} port(s) can't be opened (another program holds them; retried every minute): ${busy.slice(0, 15).map((x) => x.port).join(', ')}${busy.length > 15 ? ' …' : ''}`);
           if (s.config && s.config.logLevel !== 'verbose') line('warn', 'Per-player join lines are off. Turn on “Log every join” to see each player routed.');
           if (!s.serviceActive) line('error', 'The dreamgate service is not running!');
         } else {
           if (p.serviceActive !== s.serviceActive) line(s.serviceActive ? 'info' : 'error', s.serviceActive ? 'DreamGate is back UP' : 'DreamGate went DOWN!');
-          for (const port of s.ports) {
-            const q = p.ports.find((x) => x.port === port.port);
-            if (!q && port.state === 'listening') line('info', `Now listening on port ${port.port}`);
-            if (port.state === 'error' && (!q || q.state !== 'error')) line('error', `Port ${port.port}: ${port.error}`);
-          }
-          for (const q of p.ports) if (!s.ports.find((x) => x.port === q.port)) line('info', `Closed port ${q.port}`);
+          if (dgPortsText(s) !== dgPortsText(p)) line('info', `Ports now: ${dgPortsText(s)}`);
+          const was = new Set(p.ports.filter((x) => x.state === 'error').map((x) => x.port));
+          const fresh = s.ports.filter((x) => x.state === 'error' && !was.has(x.port));
+          if (fresh.length) line('error', `Can't open ${fresh.slice(0, 15).map((x) => x.port).join(', ')}${fresh.length > 15 ? ' …' : ''}: ${fresh[0].error}`);
           if (s.stats && p.stats) {
             const dRej = s.stats.rejected - p.stats.rejected;
             if (dRej > 20) line('warn', `${dRej} connections rejected in the last few seconds — bots or an attack?`);
@@ -1674,7 +1720,8 @@
           el('span', { class: 'chip' }, `players connected ${s.stats ? s.stats.active : '—'}`),
           el('span', { class: 'chip' }, `joins routed ${s.stats ? s.stats.routed : '—'}`),
           el('span', { class: 'chip' }, `rejected ${s.stats ? s.stats.rejected : '—'}`),
-          ...s.ports.map((x) => el('span', { class: 'chip', title: x.error || '' }, el('span', { class: `dot ${x.state === 'listening' ? 'ok' : 'bad'}`, style: 'margin-right:6px' }), `:${x.port}`))
+          el('span', { class: 'chip' }, el('span', { class: 'dot ok', style: 'margin-right:6px' }), `${dgTotals(s).listening} port(s) listening`),
+          dgTotals(s).error ? el('span', { class: 'chip bad' }, `${dgTotals(s).error} busy`) : null
         );
         c.prev = s;
         c.since = s.time - 1; // journal --since is per-second; duplicates are filtered by `seen`
@@ -1713,6 +1760,20 @@
     return c;
   }
 
+  /** Port chips: ranges as one chip, busy ports red (first few, then a count). */
+  function dgPortChips(st) {
+    const ok = st.ports.filter((p) => p.state === 'listening');
+    const busy = st.ports.filter((p) => p.state !== 'listening');
+    const chips = ok.slice(0, 12).map((p) =>
+      el('span', { class: `chip${p.main ? ' main' : ''}` }, p.to > p.port ? `:${p.port}–${p.to} · ${p.count}` : `:${p.port}${p.main ? ' · main' : ''}`)
+    );
+    if (ok.length > 12) chips.push(el('span', { class: 'chip' }, `+${ok.length - 12} more`));
+    chips.push(...busy.slice(0, 6).map((p) => el('span', { class: 'chip bad', title: p.error || '' }, `:${p.port} · ${p.error || p.state}`)));
+    const t = dgTotals(st);
+    if (busy.length > 6) chips.push(el('span', { class: 'chip bad', title: busy.map((p) => p.port).join(', ') }, `+${(t.error || busy.length) - 6} more busy`));
+    return chips;
+  }
+
   // ---- render ----
   function renderGateways() {
     const root = $('#gateways');
@@ -1741,14 +1802,14 @@
             return el(
               'tr',
               {},
-              el('td', {}, el('div', { style: 'font-weight:600' }, r.name)),
+              el('td', {}, el('div', { style: 'font-weight:600' }, r.name), el('div', { class: 'muted small' }, r.mode === 'any' ? 'Minecraft + TCP' : 'Minecraft')),
               el(
                 'td',
                 {},
                 el('div', { class: 'mono', style: 'display:flex;gap:6px;align-items:center' }, join, el('button', { type: 'button', class: 'icon-btn inline', title: 'Copy', 'aria-label': `Copy ${join}`, html: ICONS.copy, onclick: () => copy(join) })),
                 el('div', { class: 'muted small' }, dgJoinNote(r))
               ),
-              el('td', { class: 'mono' }, r.backend),
+              el('td', { class: 'mono' }, r.backend, r.samePort ? el('div', { class: 'muted small', style: 'font-family:inherit' }, 'same port as joined') : null),
               el('td', {}, el('span', { class: `chip${r.proxyProtocol ? ' main' : ''}` }, r.proxyProtocol ? 'real IP on' : 'off')),
               el(
                 'td',
@@ -1799,9 +1860,7 @@
               ? el(
                   'div',
                   { class: 'chips' },
-                  st.ports.map((p) =>
-                    el('span', { class: `chip${p.state === 'listening' ? (p.main ? ' main' : '') : ' bad'}`, title: p.error || '' }, `:${p.port}${p.main ? ' · main' : ''}${p.state === 'listening' ? '' : ` · ${p.error || p.state}`}`)
-                  )
+                  dgPortChips(st)
                 )
               : null
           ),
@@ -1892,7 +1951,7 @@
           ? el(
               'div',
               { class: 'note', style: 'margin:14px 0 0' },
-              `Every route port must also be allowed (TCP) in the provider's firewall in front of ${gw.host}. If a port shows as listening here but players time out, that firewall is blocking it.`
+              `Every route port or range must also be allowed (TCP) in the provider's firewall in front of ${gw.host}. If a port shows as listening here but players time out, that firewall is blocking it.`
             )
           : null,
         dgOpen === `route:${gw.id}` ? dgKeepForm(`route:${gw.id}`, () => routeForm(gw)) : null,

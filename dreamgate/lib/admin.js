@@ -7,7 +7,7 @@
 const http = require('http');
 const crypto = require('crypto');
 const net = require('net');
-const { parseBackend, normHost, normIp, normPort, routeKey, describeMatch } = require('./routes');
+const { parseBackend, normHost, normIp, normPorts, portText, routeKey, describeMatch, MAX_RANGE } = require('./routes');
 
 const HOST_RE = /^(\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
@@ -21,21 +21,29 @@ function validateRoute(body, opts = {}) {
   const errors = {};
   const host = normHost(body.host);
   const ip = normIp(body.ip);
-  const port = normPort(body.port);
+  const ports = normPorts(body.port);
   const proxyProtocol = Boolean(body.proxyProtocol);
+  const mode = body.mode === 'any' ? 'any' : 'minecraft';
   if (host && !HOST_RE.test(host)) errors.host = 'Enter a domain like survival.example.com (or *.example.com), or leave it empty';
   if (ip && !net.isIP(ip)) errors.ip = 'Enter the front VPS IP players connect to, e.g. 2.27.157.201, or leave it empty';
-  if (Number.isNaN(port)) errors.port = 'Enter a port from 1 to 65535, or leave it empty';
-  else if (port && (opts.reservedPorts || []).includes(port)) errors.port = `Port ${port} is used by the admin API`;
-  if (!host && !ip && !port && !errors.host && !errors.ip && !errors.port) {
+  if (Number.isNaN(ports)) errors.port = `Enter a port (25570) or a range (25500-40000, at most ${MAX_RANGE} ports), or leave it empty`;
+  else if (ports) {
+    const hit = (opts.reservedPorts || []).find((p) => p >= ports.from && p <= ports.to);
+    if (hit) errors.port = `Port ${hit} is used by the admin API — leave it out of the range`;
+  }
+  if (!host && !ip && !ports && !errors.host && !errors.ip && !errors.port) {
     errors.match = 'Set at least one of: domain, port, or IP';
   }
-  if (!parseBackend(body.backend)) errors.backend = 'Enter the backend as ip:port, e.g. 34.131.69.55:25565';
-  const name = String(body.name || host || describeMatch({ ip, port })).trim().slice(0, 40);
-  const route = { name, backend: String(body.backend || '').trim(), proxyProtocol };
+  if (mode === 'any' && host) errors.host = '“Any TCP” routes match by port only — other protocols carry no Minecraft domain';
+  const backend = parseBackend(body.backend);
+  if (!backend) errors.backend = 'Enter the backend as ip:port (34.131.69.55:25565), or just the IP to use the same port the player joined on';
+  else if (!backend.port && !ports) errors.backend = 'Without a port here, players go to the same port they joined on — so set a port or range above';
+  const name = String(body.name || host || describeMatch({ ip, ports: Number.isNaN(ports) ? null : ports })).trim().slice(0, 40);
+  const route = { name, backend: backend && !backend.port ? backend.host : String(body.backend || '').trim(), proxyProtocol };
   if (host) route.host = host;
   if (ip) route.ip = ip;
-  if (port) route.port = port;
+  if (ports) route.port = ports.from === ports.to ? ports.from : portText(ports);
+  if (mode === 'any') route.mode = 'any';
   return { errors, route };
 }
 
@@ -90,6 +98,7 @@ function createAdminServer(routeTable, gateway, opts = {}) {
           ok: true,
           stats: gateway ? gateway.stats : null,
           ports: gateway && gateway.ports ? gateway.ports() : [],
+          portTotals: gateway && gateway.portTotals ? gateway.portTotals() : null,
           routes: routeTable.list().length,
           default: routeTable.default ? `${routeTable.default.backend.host}:${routeTable.default.backend.port}` : null,
         });
@@ -103,10 +112,12 @@ function createAdminServer(routeTable, gateway, opts = {}) {
             name: r.name,
             host: r.host || null,
             ip: r.ip || null,
-            port: r.port || null,
+            port: r.ports ? (r.ports.from === r.ports.to ? r.ports.from : portText(r.ports)) : null,
             match: describeMatch(r),
-            backend: `${r.backend.host}:${r.backend.port}`,
+            backend: r.backend.port ? `${r.backend.host}:${r.backend.port}` : r.backend.host,
+            samePort: !r.backend.port,
             proxyProtocol: r.proxyProtocol,
+            mode: r.mode,
           })),
         });
       }
@@ -142,7 +153,7 @@ function createAdminServer(routeTable, gateway, opts = {}) {
         const body = await readBody();
         if (!body) return send(res, 400, { error: 'invalid JSON' });
         const val = body.backend == null || body.backend === '' ? null : String(body.backend).trim();
-        if (val && !parseBackend(val) && !(routeTable.raw.routes || []).some((r) => normHost(r.host) === normHost(val))) {
+        if (val && !(parseBackend(val) && parseBackend(val).port) && !(routeTable.raw.routes || []).some((r) => normHost(r.host) === normHost(val))) {
           return send(res, 400, { error: 'default must be ip:port or an existing route host' });
         }
         routeTable.save({ ...routeTable.raw, default: val });

@@ -401,3 +401,4 @@ input[aria-invalid=true] { border-color: rgba(239, 68, 68, .7); box-shadow: 0 0 
 .console-bar { display: flex; flex-wrap: wrap; gap: 6px; padding: 10px 14px; border-bottom: 1px solid var(--border-subtle); background: rgba(7,9,14,.6); min-height: 44px; }
 .console-log { height: 320px; }
 .terminal .ln.out { color: #c8d3e3; }
+.nodes .chip { white-space: nowrap; }

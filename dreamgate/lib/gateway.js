@@ -7,8 +7,9 @@
 // where an inbound WireGuard/UDP tunnel did not.
 
 const net = require('net');
-const { parseHandshake, buildKickPacket, buildStatusResponse } = require('./mcproto');
+const { parseHandshake, buildKickPacket, buildStatusResponse, notMinecraft } = require('./mcproto');
 const { buildV2Header } = require('./proxyproto');
+const { compressPorts } = require('./routes');
 
 const DEFAULTS = {
   handshakeTimeoutMs: 7000, // drop a client that connects but never sends a valid handshake
@@ -16,6 +17,8 @@ const DEFAULTS = {
   idleTimeoutMs: 0, // 0 = no idle timeout once connected (Minecraft keep-alives handle it)
   maxConnections: 20000,
   maxConnPerIp: 200, // cheap guard against a single IP opening floods
+  rawWaitMs: 1000, // "any" routes: a client silent this long is forwarded as plain TCP (server-speaks-first, e.g. Votifier)
+  retryPortsMs: 60000, // retry ports another program was holding
   kickMessage: 'This server address is not set up here.',
 };
 
@@ -64,43 +67,96 @@ class Gateway {
    */
   syncPorts(ports, opts = {}) {
     if (this.mainPort == null) return; // main listener not up yet; index.js syncs once it is
-    const want = new Set(ports.filter((p) => p !== this.mainPort && !(opts.reserved || []).includes(p)));
+    this._lastSync = { ports, opts };
+    if (!this._retryTimer) {
+      // ports held by another program (e.g. Velocity) are retried, so freeing them later just works
+      this._retryTimer = setInterval(() => this._lastSync && this.syncPorts(this._lastSync.ports, { ...this._lastSync.opts, quiet: true }), this.opts.retryPortsMs || 60000);
+      this._retryTimer.unref();
+    }
+    const reserved = opts.reserved || [];
+    const want = new Set(ports.filter((p) => p !== this.mainPort && !reserved.includes(p)));
+    const closed = [];
     for (const [port, entry] of this.listeners) {
       if (entry.main || want.has(port)) continue;
       entry.server.close();
       this.listeners.delete(port);
-      this.log('info', `closed port ${port} (no route uses it)`);
+      closed.push(port);
     }
+    if (closed.length) this.log('info', `closed ${closed.length} port(s) no route uses any more: ${compressPorts(closed)}`);
+
+    // open the missing ones; report the batch in one line instead of one per port
+    const opened = [];
+    const failed = new Map(); // error text -> ports
+    let pending = 0;
+    const finish = () => {
+      if (--pending > 0) return;
+      if (opened.length) this.log('info', `listening on ${opened.length} new port(s): ${compressPorts(opened)}`);
+      for (const [err, list] of failed) this.log('error', `cannot open ${list.length} port(s) — ${err}: ${compressPorts(list)} (retrying every minute)`);
+    };
     for (const port of want) {
       const existing = this.listeners.get(port);
       if (existing && existing.state !== 'error') continue;
+      const wasError = existing ? existing.error : null;
       const server = this._makeServer();
       const entry = { server, port, state: 'opening', error: null, main: false };
       this.listeners.set(port, entry);
+      pending++;
       server.once('listening', () => {
         entry.state = 'listening';
-        this.log('info', `listening on ${this.listenHost}:${port}`);
+        opened.push(port);
+        finish();
       });
-      server.on('error', (e) => {
+      server.once('error', (e) => {
         entry.state = 'error';
-        entry.error = e.code === 'EADDRINUSE' ? 'port already in use by another program' : e.message;
-        this.log('error', `cannot open port ${port}: ${entry.error}`);
+        entry.error = e.code === 'EADDRINUSE' ? 'port already in use by another program' : e.code === 'EMFILE' ? 'too many open files (raise LimitNOFILE)' : e.message;
+        // only report ports whose problem is new (retries and repeat reloads stay quiet)
+        if (wasError !== entry.error) {
+          if (!failed.has(entry.error)) failed.set(entry.error, []);
+          failed.get(entry.error).push(port);
+        }
+        finish();
       });
       server.listen(port, this.listenHost);
     }
-    for (const p of opts.reserved || []) {
-      if (ports.includes(p)) this.log('warn', `port ${p} is reserved (admin API) — routes on it are ignored`);
+    for (const p of reserved) {
+      if (ports.includes(p) && !opts.quiet) this.log('warn', `port ${p} is reserved (admin API) — routes on it are ignored`);
     }
   }
 
-  /** Listener status for the admin API. */
+  /**
+   * Listener status for the admin API, compacted: runs of listening ports become one
+   * entry {port, to, count}; errors are listed per port (capped).
+   */
   ports() {
-    return [...this.listeners.values()]
-      .map((e) => ({ port: e.port, main: e.main, state: e.state, error: e.error }))
-      .sort((a, b) => a.port - b.port);
+    const all = [...this.listeners.values()].sort((a, b) => a.port - b.port);
+    const out = [];
+    let errors = 0;
+    for (const e of all) {
+      if (e.state === 'listening' && !e.main) {
+        const last = out[out.length - 1];
+        if (last && last.state === 'listening' && !last.main && last.to === e.port - 1) {
+          last.to = e.port;
+          last.count += 1;
+          continue;
+        }
+        out.push({ port: e.port, to: e.port, count: 1, main: false, state: 'listening', error: null });
+        continue;
+      }
+      if (e.state === 'error' && ++errors > 200) continue;
+      out.push({ port: e.port, to: e.port, count: 1, main: e.main, state: e.state, error: e.error });
+    }
+    return out;
+  }
+
+  /** Totals for the admin API. */
+  portTotals() {
+    const t = { listening: 0, error: 0, opening: 0 };
+    for (const e of this.listeners.values()) t[e.state] = (t[e.state] || 0) + 1;
+    return t;
   }
 
   close(cb) {
+    clearInterval(this._retryTimer);
     const extra = [...this.listeners.values()].filter((e) => !e.main);
     for (const e of extra) e.server.close();
     this.listeners.clear();
@@ -139,6 +195,10 @@ class Gateway {
     };
     client.once('close', cleanupClient);
 
+    // An "any" route on this port lets non-Minecraft traffic through as plain TCP.
+    const hostless = this.routes.lookup('', listenPort, listenIp, { hostless: true });
+    const rawRoute = hostless && hostless.mode === 'any' ? hostless : null;
+
     const hsTimer = setTimeout(() => {
       if (!done) {
         done = true;
@@ -146,10 +206,21 @@ class Gateway {
       }
     }, this.opts.handshakeTimeoutMs);
 
+    const stopReading = () => {
+      client.removeListener('data', onData);
+      // Removing the 'data' listener does NOT pause a flowing socket: anything the
+      // player sends while we dial the backend (the Login Start packet) would be
+      // emitted to nobody and lost. Pause so it buffers until pipe() resumes it.
+      client.pause();
+      clearTimeout(hsTimer);
+      clearTimeout(rawTimer);
+    };
+
     const fail = (reason, kick, nextState, protocol) => {
       if (done) return;
       done = true;
       clearTimeout(hsTimer);
+      clearTimeout(rawTimer);
       this.stats.rejected += 1;
       this.log('reject', `${ip}: ${reason}`);
       if (kick && nextState === 2) client.end(buildKickPacket(kick));
@@ -157,29 +228,38 @@ class Gateway {
       else client.destroy();
     };
 
+    // Not Minecraft (web map, Votifier, plugin API…): forward the bytes as they are.
+    const goRaw = () => {
+      if (done) return;
+      done = true;
+      stopReading();
+      this._connectBackend(client, rawRoute, buf, ip, '', null, { raw: true });
+    };
+    // Server-speaks-first protocols (Votifier) send nothing until greeted: forward after a pause.
+    const rawTimer = rawRoute ? setTimeout(goRaw, this.opts.rawWaitMs) : null;
+
     const onData = (chunk) => {
       if (done) return;
       buf = Buffer.concat([buf, chunk]);
+      if (rawRoute && notMinecraft(buf)) return goRaw(); // web map, API… no need to wait
       let hs;
       try {
         hs = parseHandshake(buf);
       } catch (e) {
+        if (rawRoute) return goRaw();
         return fail(`bad handshake (${e.message})`);
       }
       if (hs.incomplete) {
-        if (buf.length > 4096) return fail('handshake too large');
+        if (buf.length > 4096) return rawRoute ? goRaw() : fail('handshake too large');
         return; // wait for more
       }
-      client.removeListener('data', onData);
-      // Removing the 'data' listener does NOT pause a flowing socket: anything the
-      // player sends while we dial the backend (the Login Start packet) would be
-      // emitted to nobody and lost. Pause so it buffers until pipe() resumes it.
-      client.pause();
-      clearTimeout(hsTimer);
+      done = true;
+      stopReading();
 
       const hostname = hs.legacy ? '' : hs.hostname;
       const route = this.routes.lookup(hostname, listenPort, listenIp);
       if (!route) {
+        done = false; // let fail() run
         return fail(
           `no route for "${hostname || '(legacy ping)'}" on ${listenIp}:${listenPort}`,
           this.opts.kickMessage,
@@ -193,9 +273,28 @@ class Gateway {
     client.on('error', () => {}); // handled by close
   }
 
-  _connectBackend(client, route, pending, ip, hostname, hs) {
+  _connectBackend(client, route, pending, ip, hostname, hs, opts = {}) {
+    const raw = Boolean(opts.raw);
     let settled = false;
-    const backend = net.connect({ host: route.backend.host, port: route.backend.port });
+    // backend without a port = the same port the player joined on
+    const bPort = route.backend.port || client.localPort;
+    const bHost = route.backend.host;
+    const target = `${bHost}:${bPort}`;
+    const kickable = !raw && hs && (hs.nextState || 2) === 2;
+
+    // never dial ourselves on the port we're answering (would loop forever)
+    const local = (client.localAddress || '').replace(/^::ffff:/, '');
+    const wildcard = this.listenHost === '0.0.0.0' || this.listenHost === '::';
+    const loopback = /^127\./.test(bHost) || bHost === '::1';
+    if (bPort === client.localPort && (bHost === local || bHost === '0.0.0.0' || (wildcard && loopback))) {
+      this.stats.rejected += 1;
+      this.log('reject', `${ip}: route ${route.name} points back at this gateway (${target}) — refusing to loop`);
+      if (kickable) client.end(buildKickPacket(`${route.name} is misconfigured.`));
+      else client.destroy();
+      return;
+    }
+
+    const backend = net.connect({ host: bHost, port: bPort });
     backend.setNoDelay(true);
     backend.setTimeout(this.opts.connectTimeoutMs);
 
@@ -203,21 +302,24 @@ class Gateway {
       settled = true;
       backend.setTimeout(0);
       try {
-        if (route.proxyProtocol) {
+        // PROXY header only on Minecraft connections: a backend's web map or Votifier
+        // port doesn't expect one, while the Minecraft port (proxy-protocol: true) does.
+        if (route.proxyProtocol && !raw) {
           const header = buildV2Header(
             { address: ip, port: client.remotePort || 0 },
-            { address: client.localAddress || route.backend.host, port: client.localPort || route.backend.port }
+            { address: client.localAddress || bHost, port: client.localPort || bPort }
           );
           backend.write(header);
         }
-        backend.write(pending); // replay handshake + any login bytes already received
+        if (pending.length) backend.write(pending); // replay handshake + any login bytes already received
       } catch {
         /* pipes below will clean up */
       }
       client.pipe(backend);
       backend.pipe(client);
       this.stats.routed += 1;
-      this.log('route', `${ip} via :${client.localPort} -> ${route.name} (${route.backend.host}:${route.backend.port})${route.proxyProtocol ? ' +proxy' : ''}`);
+      if (raw) this.stats.rawRouted = (this.stats.rawRouted || 0) + 1;
+      this.log('route', `${ip} via :${client.localPort} -> ${route.name} (${target})${raw ? ' tcp' : ''}${route.proxyProtocol && !raw ? ' +proxy' : ''}`);
     });
 
     const killBoth = () => {
@@ -227,8 +329,8 @@ class Gateway {
     backend.once('timeout', () => {
       if (!settled) {
         this.stats.rejected += 1;
-        this.log('reject', `${ip}: backend ${route.backend.host}:${route.backend.port} timed out`);
-        if ((hs.nextState || 2) === 2) client.end(buildKickPacket(`${route.name} is not responding right now.`));
+        this.log('reject', `${ip}: backend ${target} timed out`);
+        if (kickable) client.end(buildKickPacket(`${route.name} is not responding right now.`));
         else client.destroy();
         backend.destroy();
       } else killBoth();
@@ -236,8 +338,8 @@ class Gateway {
     backend.once('error', (e) => {
       if (!settled) {
         this.stats.rejected += 1;
-        this.log('reject', `${ip}: backend ${route.backend.host}:${route.backend.port} error (${e.code || e.message})`);
-        if ((hs.nextState || 2) === 2) client.end(buildKickPacket(`${route.name} is offline right now.`));
+        this.log('reject', `${ip}: backend ${target} error (${e.code || e.message})`);
+        if (kickable) client.end(buildKickPacket(`${route.name} is offline right now.`));
         else client.destroy();
       } else killBoth();
     });

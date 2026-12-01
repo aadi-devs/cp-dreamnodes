@@ -242,7 +242,7 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
   );
   await wait(150);
   const st = (await api('GET', '/api/status')).body;
-  check('gateway opened the new ports by itself', [P1, P2].every((p) => st.ports.some((x) => x.port === p && x.state === 'listening')));
+  check("gateway opened the new ports by itself", [P1, P2].every((p) => st.ports.some((x) => x.port <= p && x.to >= p && x.state === "listening")));
 
   let c0 = count();
   await client(P1, 'whatever.example.com');
@@ -320,6 +320,129 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
   const listed = (await api('GET', '/api/routes')).body.routes;
   check('route list shows port and match', listed.some((r) => r.port === P1 && r.match === `*:${P1}`));
   D.server.close();
+
+  // 11. PORT RANGE, SAME PORT, ANY-TCP — the hosting setup: every port -> same port on a node
+  //     Backends listen on 127.0.0.2 (another "machine") on the same port numbers the gateway uses.
+  const freeRun = async (n) => {
+    for (let tries = 0; tries < 50; tries++) {
+      const base = 41000 + Math.floor(Math.random() * 8000);
+      const ok = await Promise.all(
+        Array.from({ length: n }, (_, i) =>
+          new Promise((r) => {
+            const s = net.createServer();
+            s.once('error', () => r(false));
+            s.listen(base + i, '127.0.0.1', () => s.close(() => r(true)));
+          })
+        )
+      );
+      if (ok.every(Boolean)) return base;
+    }
+    throw new Error('no free port run');
+  };
+  const R = await freeRun(4); // R..R+3
+  const nodeSrv = []; // fake "customer servers" on the node, same port numbers
+  for (let i = 0; i < 4; i++) {
+    const rec = { conns: [] };
+    rec.server = net.createServer((sock) => {
+      const c = { data: Buffer.alloc(0) };
+      rec.conns.push(c);
+      if (i === 2) sock.write('VOTIFIER 2.0 hello\n'); // server-speaks-first service on R+2
+      sock.on('data', (d) => {
+        c.data = Buffer.concat([c.data, d]);
+        sock.write(`ACK:${R + i}`);
+      });
+      sock.on('error', () => {});
+    });
+    await new Promise((r) => rec.server.listen(R + i, '127.0.0.2', r));
+    nodeSrv.push(rec);
+  }
+  const got = (i) => nodeSrv[i].conns.length;
+
+  const rr = await api('POST', '/api/routes', { name: 'Node1', port: `${R}-${R + 3}`, backend: '127.0.0.2', proxyProtocol: true, mode: 'any' });
+  check('API: port range with same-port backend accepted', rr.status === 200 && rr.body.route.port === `${R}-${R + 3}` && rr.body.route.backend === '127.0.0.2');
+  await wait(200);
+  const st11 = (await api('GET', '/api/status')).body;
+  check('status compacts the range into one entry', st11.ports.some((x) => x.port === R && x.to === R + 3 && x.count === 4));
+  check('status totals count every port', st11.portTotals && st11.portTotals.listening >= 4);
+
+  await client(R + 1, 'customer.example.com');
+  await wait(100);
+  check('join on R+1 -> same port R+1 on the node', got(1) === 1 && got(0) === 0);
+  check('Minecraft on a range gets the PROXY header', nodeSrv[1].conns[0].data.subarray(0, 12).equals(PROXY_SIG));
+  check('PROXY header carries the joined port', nodeSrv[1].conns[0].data.readUInt16BE(26) === R + 1);
+
+  // web map / HTTP on R: forwarded raw, no PROXY header
+  const httpReply = await new Promise((resolve) => {
+    const s = net.connect(R, '127.0.0.1', () => s.write('GET / HTTP/1.1\r\nHost: map\r\n\r\n'));
+    let rep = '';
+    s.on('data', (d) => (rep += d));
+    setTimeout(() => (s.destroy(), resolve(rep)), 500);
+  });
+  check('non-Minecraft TCP (HTTP) forwarded on an "any" range', got(0) === 1 && httpReply.includes(`ACK:${R}`));
+  check('raw TCP gets no PROXY header (web maps would choke on it)', nodeSrv[0].conns[0].data.toString().startsWith('GET / HTTP/1.1'));
+
+  // server-speaks-first (Votifier) on R+2: client sends nothing, still gets the greeting
+  const greet = await new Promise((resolve) => {
+    const s = net.connect(R + 2, '127.0.0.1');
+    let rep = '';
+    s.on('data', (d) => (rep += d));
+    setTimeout(() => (s.destroy(), resolve(rep)), 1600);
+  });
+  check('server-first protocol (Votifier) works through an "any" range', greet.includes('VOTIFIER 2.0'));
+
+  // priorities: exact port > domain > range
+  await api('POST', '/api/routes', { name: 'Exact', port: R + 3, backend: `127.0.0.1:${B.port()}` });
+  await api('POST', '/api/routes', { name: 'Dom', host: 'special.dreamnodes.cloud', backend: `127.0.0.1:${C.port()}` });
+  await wait(200);
+  c0 = count();
+  await client(R + 3, 'x.example.com');
+  await wait(100);
+  check('exact port route beats the range', count().B === c0.B + 1 && got(3) === 0);
+  c0 = count();
+  await client(R + 1, 'special.dreamnodes.cloud');
+  await wait(100);
+  check('domain route beats the range', count().C === c0.C + 1 && got(1) === 1);
+  c0 = count();
+  await client(R + 1, 'anything-else.example.com');
+  await wait(100);
+  check('everything else on the range still goes to the same port', got(1) === 2);
+
+  // minecraft-only range drops non-Minecraft traffic
+  await api('POST', '/api/routes', { name: 'Node1', port: `${R}-${R + 3}`, backend: '127.0.0.2', proxyProtocol: true });
+  await wait(200);
+  const before0 = got(0);
+  await new Promise((resolve) => {
+    const s = net.connect(R, '127.0.0.1', () => s.write('GET / HTTP/1.1\r\n\r\n'));
+    s.on('close', resolve);
+    s.on('error', resolve);
+    setTimeout(() => (s.destroy(), resolve()), 500);
+  });
+  await wait(100);
+  check('Minecraft-only range drops non-Minecraft traffic', got(0) === before0);
+  await client(R, 'mc.example.com');
+  await wait(100);
+  check('Minecraft-only range still routes Minecraft', got(0) === before0 + 1);
+
+  // loop guard: same-port backend = the gateway's own address
+  const L = (await freeRun(1));
+  await api('POST', '/api/routes', { name: 'Loop', port: L, backend: '127.0.0.1' });
+  await wait(200);
+  const loopRes = await client(L, 'x.example.com');
+  check('same-port route back to the gateway itself is refused (no loop)', loopRes.reply.length > 0 && gateway.stats.active < 5);
+
+  // validation
+  check('API rejects a range bigger than the limit', (await api('POST', '/api/routes', { port: '1000-30000', backend: '1.2.3.4' })).status === 400);
+  check('API rejects a backend without port when there is no port to copy', (await api('POST', '/api/routes', { host: 'a.example.com', backend: '1.2.3.4' })).status === 400);
+  check('API rejects "any" mode with a domain', (await api('POST', '/api/routes', { host: 'a.example.com', port: 5000, backend: '1.2.3.4', mode: 'any' })).status === 400);
+  check('API rejects a range containing the admin port', (await api('POST', '/api/routes', { port: `${aport - 1}-${aport + 1}`, backend: '1.2.3.4' })).status === 400);
+
+  // delete the range by its match -> its ports close
+  const delR = await api('DELETE', `/api/routes?port=${R}-${R + 3}`);
+  check('API deletes a range route by its range', delR.status === 200 && delR.body.removed === 1);
+  await wait(200);
+  const st11b = (await api('GET', '/api/status')).body;
+  check('range ports close (exact-port route on R+3 stays)', !st11b.ports.some((x) => x.port <= R + 1 && x.to >= R) && st11b.ports.some((x) => x.port === R + 3));
+  nodeSrv.forEach((n) => n.server.close());
 
   console.log(`\nAll ${passed} checks passed.`);
   gateway.close();

@@ -115,4 +115,23 @@ function buildStatusResponse(motd, protocol) {
   return Buffer.concat([writeVarInt(body.length), body]);
 }
 
-module.exports = { readVarInt, writeVarInt, parseHandshake, buildKickPacket, buildStatusResponse, MAX_HANDSHAKE_BYTES };
+/**
+ * Cheap early check for mixed ports: true as soon as the bytes can't be the start of a
+ * Minecraft handshake (e.g. "GET " from a web map), so plain TCP needn't wait for a timeout.
+ * A handshake is [VarInt length 3..1024][packet id 0x00]…, or a legacy ping starting 0xFE.
+ */
+function notMinecraft(buf) {
+  if (!buf.length || buf[0] === 0xfe) return false;
+  let len;
+  try {
+    len = readVarInt(buf, 0);
+  } catch {
+    return true;
+  }
+  if (!len) return false; // need more bytes
+  if (len.value < 3 || len.value > 1024) return true;
+  if (buf.length <= len.size) return false;
+  return buf[len.size] !== 0x00;
+}
+
+module.exports = { notMinecraft, readVarInt, writeVarInt, parseHandshake, buildKickPacket, buildStatusResponse, MAX_HANDSHAKE_BYTES };
