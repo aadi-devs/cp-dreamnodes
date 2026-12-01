@@ -27,6 +27,7 @@ mitigation far better, and it preserves each player's real IP with PROXY protoco
 ## What it does
 
 - **Routes by domain.** `survival.x` → backend A, `skyblock.x` → backend B. One listen port, many backends. Supports `*.mc.x` wildcards and a default backend.
+- **UDP too.** Bedrock (Geyser) and Simple Voice Chat on the same ports, per route.
 - **Port ranges, same port.** One route like `25500-40000 → node IP` sends every port to the same port on the node — built for hosting many customer servers.
 - **Routes by port (and IP).** `front-ip:25570` → backend A, `front-ip:25571` → backend B. Ports open automatically when you add a route and close when you remove it. A route can also match which front IP the player used, for VPSes with several IPs.
 - **Preserves player IPs** with PROXY protocol v2 (per route). Backends see the real player, so bans, geo and anti-abuse keep working.
@@ -111,7 +112,7 @@ For a hosting node, one route covers every customer server. Anyone joining
 ```bash
 curl -X POST http://127.0.0.1:8090/api/routes -H "Authorization: Bearer <token>" \
   -H 'Content-Type: application/json' \
-  -d '{"name":"Node 1","port":"25500-40000","backend":"34.131.69.55","mode":"any","proxyProtocol":false}'
+  -d '{"name":"Node 1","port":"25500-40000","backend":"34.131.69.55","mode":"any","udp":true,"proxyProtocol":false}'
 ```
 
 - **`port`** can be a range (up to 20,000 ports per route, 30,000 in total). DreamGate opens
@@ -119,7 +120,12 @@ curl -X POST http://127.0.0.1:8090/api/routes -H "Authorization: Bearer <token>"
 - **`backend` without a port** means "the same port the player joined on".
 - **`"mode": "any"`** also forwards non-Minecraft TCP on those ports (Dynmap/BlueMap web maps,
   Votifier, plugin APIs) as plain TCP. Minecraft connections still get kick messages and
-  domain routing. **UDP is not forwarded** (Simple Voice Chat, Geyser/Bedrock).
+  domain routing.
+- **`"udp": true`** also forwards UDP on the same ports — Bedrock players via Geyser and
+  Simple Voice Chat. Each player address gets a session to the same port on the node.
+  UDP routes match by port only (UDP has no domain), and the backend sees the gateway IP
+  for UDP. A session only stays open once the backend answers, sessions are capped per IP
+  (40) and in total (20,000), so junk from spoofed sources expires within seconds.
 - **`proxyProtocol`** on a range applies to *every* Minecraft server in it: each must have
   `proxy-protocol: true`, or it can't be joined. Raw TCP never gets a PROXY header.
 - Priority: an exact port route beats a domain route, which beats a range. So you can still
@@ -168,7 +174,10 @@ firewall. The gateway's outbound connections come from the front VPS IP.
 
 ## Limits (be honest about these)
 
-- **Java only.** Bedrock uses UDP and needs a separate path — this gateway is TCP.
+- **UDP is per route** (`"udp": true`, port routes only) and carries no real player IP.
+  During a DDoS, UDP replies from the backends arrive at the gateway as inbound UDP — if
+  the protection in front of the VPS filters UDP hard (as it did for WireGuard), Bedrock
+  and voice chat suffer first; Java/TCP is unaffected.
 - **The gateway is a single point of failure** until you run a second one on another
   protected IP with DNS failover.
 - **It is not DDoS protection by itself.** It relies on the protected network in front of

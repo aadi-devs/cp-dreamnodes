@@ -34,6 +34,10 @@ function validateRoute(body, opts = {}) {
   if (!host && !ip && !ports && !errors.host && !errors.ip && !errors.port) {
     errors.match = 'Set at least one of: domain, port, or IP';
   }
+  const udp = Boolean(body.udp);
+  if (udp && !ports && !errors.port) errors.port = 'UDP needs a port or range (UDP carries no domain)';
+  else if (udp && host) errors.host = 'UDP routes match by port only — leave the domain empty, or turn UDP off';
+  else if (udp && ip) errors.ip = 'UDP routes match by port only — pick “Any IP”, or turn UDP off';
   if (mode === 'any' && host) errors.host = '“Any TCP” routes match by port only — other protocols carry no Minecraft domain';
   const backend = parseBackend(body.backend);
   if (!backend) errors.backend = 'Enter the backend as ip:port (34.131.69.55:25565), or just the IP to use the same port the player joined on';
@@ -44,6 +48,7 @@ function validateRoute(body, opts = {}) {
   if (ip) route.ip = ip;
   if (ports) route.port = ports.from === ports.to ? ports.from : portText(ports);
   if (mode === 'any') route.mode = 'any';
+  if (udp) route.udp = true;
   return { errors, route };
 }
 
@@ -99,6 +104,8 @@ function createAdminServer(routeTable, gateway, opts = {}) {
           stats: gateway ? gateway.stats : null,
           ports: gateway && gateway.ports ? gateway.ports() : [],
           portTotals: gateway && gateway.portTotals ? gateway.portTotals() : null,
+          udpPorts: gateway && gateway.udp ? gateway.udp.ports() : [],
+          udpTotals: gateway && gateway.udp ? gateway.udp.totals() : null,
           routes: routeTable.list().length,
           default: routeTable.default ? `${routeTable.default.backend.host}:${routeTable.default.backend.port}` : null,
         });
@@ -118,6 +125,7 @@ function createAdminServer(routeTable, gateway, opts = {}) {
             samePort: !r.backend.port,
             proxyProtocol: r.proxyProtocol,
             mode: r.mode,
+            udp: Boolean(r.udp),
           })),
         });
       }

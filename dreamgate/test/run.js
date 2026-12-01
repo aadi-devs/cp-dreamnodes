@@ -444,6 +444,106 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
   check('range ports close (exact-port route on R+3 stays)', !st11b.ports.some((x) => x.port <= R + 1 && x.to >= R) && st11b.ports.some((x) => x.port === R + 3));
   nodeSrv.forEach((n) => n.server.close());
 
+  // 12. UDP: Bedrock (Geyser) / Simple Voice Chat through a range, same port on the node
+  const dgram = require('dgram');
+  gateway.udp.opts.udpUnconfirmedMs = 400; // short timers for the test
+  gateway.udp.opts.udpIdleMs = 800;
+  const syncAll = () => {
+    gateway.syncPorts(routes.listenPorts(), { reserved: [aport] });
+    gateway.syncUdpPorts(routes.udpPorts());
+  };
+  routes.removeAllListeners('reload');
+  routes.on('reload', syncAll);
+
+  const U = await freeRun(3); // U..U+2
+  const udpNode = []; // fake Geyser servers: echo "PONG:<port>:<payload>" — except U+2 stays silent
+  for (let i = 0; i < 3; i++) {
+    const sock = dgram.createSocket('udp4');
+    const rec = { sock, got: [], peers: new Set() };
+    sock.on('message', (m, r) => {
+      rec.got.push(m.toString());
+      rec.peers.add(`${r.address}:${r.port}`);
+      if (i !== 2) sock.send(`PONG:${U + i}:${m}`, r.port, r.address);
+    });
+    await new Promise((r) => sock.bind(U + i, '127.0.0.2', r));
+    udpNode.push(rec);
+  }
+  const udpAsk = (port, payload, { from } = {}) =>
+    new Promise((resolve) => {
+      const c = from || dgram.createSocket('udp4');
+      const replies = [];
+      const onMsg = (m) => replies.push(m.toString());
+      c.on('message', onMsg);
+      c.send(payload, port, '127.0.0.1');
+      setTimeout(() => {
+        c.removeListener('message', onMsg);
+        if (!from) c.close();
+        resolve(replies);
+      }, 250);
+    });
+
+  const ru = await api('POST', '/api/routes', { name: 'Node1 UDP', port: `${U}-${U + 2}`, backend: '127.0.0.2', udp: true, mode: 'any' });
+  check('API: range route with UDP accepted', ru.status === 200 && ru.body.route.udp === true);
+  await wait(250);
+  const stU = (await api('GET', '/api/status')).body;
+  check('UDP ports opened for the range', stU.udpPorts.some((x) => x.port === U && x.to === U + 2 && x.state === 'listening'));
+  check('TCP ports opened for the same range too', stU.ports.some((x) => x.port <= U && x.to >= U + 2));
+
+  const player = dgram.createSocket('udp4');
+  await new Promise((r) => player.bind(0, '127.0.0.1', r));
+  let rep = await udpAsk(U + 1, 'unconnected-ping', { from: player });
+  check('UDP on U+1 reaches the node on the same port and the reply comes back', rep.length === 1 && rep[0] === `PONG:${U + 1}:unconnected-ping`);
+  rep = await udpAsk(U + 1, 'second', { from: player });
+  check('second datagram reuses the same session', rep[0] === `PONG:${U + 1}:second` && udpNode[1].peers.size === 1);
+  rep = await udpAsk(U, 'other-port');
+  check('another port in the range goes to its own port', rep[0] === `PONG:${U}:other-port`);
+  check('status counts UDP sessions', (await api('GET', '/api/status')).body.stats.udpSessions >= 2);
+
+  // backend never answers -> session is "unconfirmed" and expires quickly (flood guard)
+  await udpAsk(U + 2, 'junk');
+  check('datagram to a silent backend still forwarded', udpNode[2].got.includes('junk'));
+  const sessBefore = gateway.udp.sessionCount;
+  await wait(gateway.udp.opts.udpUnconfirmedMs + gateway.udp.opts.udpSweepMs + 200);
+  check('unanswered session expires after a few seconds', gateway.udp.sessionCount < sessBefore);
+
+  // confirmed sessions expire after the idle time
+  await wait(gateway.udp.opts.udpIdleMs + gateway.udp.opts.udpSweepMs + 200);
+  check('idle confirmed sessions are closed', gateway.udp.sessionCount === 0);
+
+  // per-IP cap: one source IP can't open unlimited sessions
+  gateway.udp.opts.udpMaxPerIp = 3;
+  const many = [];
+  for (let i = 0; i < 6; i++) many.push(udpAsk(U + 1, `flood${i}`));
+  const res = await Promise.all(many);
+  check('per-IP session cap drops the extra sources', res.filter((r) => r.length).length === 3 && gateway.stats.udpDropped >= 3);
+  gateway.udp.opts.udpMaxPerIp = 40;
+
+  // exact-port UDP route beats the range
+  const solo = dgram.createSocket('udp4');
+  solo.on('message', (m, r) => solo.send(`SOLO:${m}`, r.port, r.address));
+  await new Promise((r) => solo.bind(0, '127.0.0.2', r));
+  await api('POST', '/api/routes', { name: 'Solo', port: U + 1, backend: `127.0.0.2:${solo.address().port}`, udp: true });
+  await wait(250);
+  rep = await udpAsk(U + 1, 'x');
+  check('exact-port UDP route beats the range', rep[0] === 'SOLO:x');
+
+  // validation
+  check('API rejects UDP without a port', (await api('POST', '/api/routes', { host: 'b.example.com', backend: '1.2.3.4:19132', udp: true })).status === 400);
+  check('API rejects UDP with a domain', (await api('POST', '/api/routes', { host: 'b.example.com', port: 19132, backend: '1.2.3.4', udp: true })).status === 400);
+  check('API rejects UDP bound to a front IP', (await api('POST', '/api/routes', { ip: '127.0.0.1', port: 19132, backend: '1.2.3.4', udp: true })).status === 400);
+  check('route list shows udp', (await api('GET', '/api/routes')).body.routes.some((r) => r.udp && r.port === `${U}-${U + 2}`));
+
+  // removing the routes closes the UDP ports
+  await api('DELETE', `/api/routes?port=${U}-${U + 2}`);
+  await api('DELETE', `/api/routes?port=${U + 1}`);
+  await wait(250);
+  check('UDP ports close when no route uses them', !(await api('GET', '/api/status')).body.udpPorts.some((x) => x.port >= U && x.port <= U + 2));
+  const after = await udpAsk(U + 1, 'gone');
+  check('nothing answers on a closed UDP port', after.length === 0);
+  player.close();
+  solo.close();
+  udpNode.forEach((n) => n.sock.close());
+
   console.log(`\nAll ${passed} checks passed.`);
   gateway.close();
   admin.close();

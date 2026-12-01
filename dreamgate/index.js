@@ -45,7 +45,10 @@ routes.on('error', (e) => log('error', e.message));
 const gateway = new Gateway(routes, { kickMessage: CONF.kickMessage, log });
 // Extra player ports come from routes that set "port"; they open/close live.
 const reservedPorts = [CONF.adminPort];
-const syncPorts = () => gateway.syncPorts(routes.listenPorts(), { reserved: reservedPorts });
+const syncPorts = () => {
+  gateway.syncPorts(routes.listenPorts(), { reserved: reservedPorts });
+  gateway.syncUdpPorts(routes.udpPorts());
+};
 gateway.listen(CONF.listenPort, CONF.listenHost, () => {
   log('info', `gateway listening on ${CONF.listenHost}:${CONF.listenPort}`);
   log('info', `routes loaded: ${routes.list().length} route(s)${routes.default ? ' + default' : ''}`);

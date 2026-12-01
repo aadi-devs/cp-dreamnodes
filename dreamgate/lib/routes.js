@@ -16,6 +16,10 @@
 //       domain routing), and anything else (web maps, Votifier, plugin APIs…) is forwarded
 //       as plain TCP. Hostless routes only (other protocols carry no Minecraft domain).
 //
+// udp: true — also forward UDP on the route's ports (Bedrock/Geyser, Simple Voice Chat).
+//       UDP has no domain and DreamGate can't see which front IP it arrived on, so UDP
+//       routes match by port (or range) only.
+//
 // Loaded from a JSON file and hot-reloaded when it changes — no restart needed.
 
 const fs = require('fs');
@@ -143,6 +147,10 @@ class RouteTable extends EventEmitter {
         this.emit('warn', `route "${label}" is mode "any" but matches a domain — only Minecraft carries a domain; skipped`);
         continue;
       }
+      const udp = Boolean(r.udp);
+      if (udp && (!ports || host || ip)) {
+        this.emit('warn', `route "${label}" forwards UDP but has ${!ports ? 'no port' : host ? 'a domain' : 'a front IP'} — UDP routes match by port only; UDP is off for it`);
+      }
       const isRange = ports && ports.to > ports.from;
       const route = {
         name: label,
@@ -153,6 +161,7 @@ class RouteTable extends EventEmitter {
         backend,
         proxyProtocol: Boolean(r.proxyProtocol),
         mode,
+        udp: udp && Boolean(ports) && !host && !ip,
       };
       route.wildSuffix = host.startsWith('*.') ? host.slice(1) : null; // "*.x" -> ".x"
       route.score = (ports ? (isRange ? 1 : 16) : 0) + (ip ? 8 : 0) + (host ? (route.wildSuffix ? 2 : 4) : 0);
@@ -212,6 +221,24 @@ class RouteTable extends EventEmitter {
       return r;
     }
     return opts.hostless ? null : this.default;
+  }
+
+  /** The route for UDP arriving on a front port: port routes with udp on, exact port before range. */
+  lookupUdp(listenPort) {
+    for (const r of this.routes) {
+      if (r.udp && listenPort >= r.ports.from && listenPort <= r.ports.to) return r;
+    }
+    return null;
+  }
+
+  /** UDP ports to listen on (ranges expanded, capped). */
+  udpPorts() {
+    const set = new Set();
+    for (const r of this.routes) {
+      if (!r.udp) continue;
+      for (let p = r.ports.from; p <= r.ports.to && set.size < MAX_LISTEN; p++) set.add(p);
+    }
+    return [...set].sort((a, b) => a - b);
   }
 
   /** Every port routes ask the gateway to listen on (ranges expanded, capped). */

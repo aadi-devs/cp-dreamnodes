@@ -10,6 +10,7 @@ const net = require('net');
 const { parseHandshake, buildKickPacket, buildStatusResponse, notMinecraft } = require('./mcproto');
 const { buildV2Header } = require('./proxyproto');
 const { compressPorts } = require('./routes');
+const { UdpRelay, UDP_DEFAULTS } = require('./udp');
 
 const DEFAULTS = {
   handshakeTimeoutMs: 7000, // drop a client that connects but never sends a valid handshake
@@ -20,6 +21,7 @@ const DEFAULTS = {
   rawWaitMs: 1000, // "any" routes: a client silent this long is forwarded as plain TCP (server-speaks-first, e.g. Votifier)
   retryPortsMs: 60000, // retry ports another program was holding
   kickMessage: 'This server address is not set up here.',
+  ...UDP_DEFAULTS,
 };
 
 class Gateway {
@@ -35,6 +37,20 @@ class Gateway {
     // port -> { server, port, state: 'opening'|'listening'|'error', error }
     this.listeners = new Map();
     this.server = this._makeServer(); // the main listener (kept for compatibility)
+    this.udp = new UdpRelay(routeTable, this.opts, this.log);
+    // UDP counters show up next to the TCP ones in /api/status
+    this.stats = new Proxy(this.stats, {
+      get: (t, k) => (k in this.udp.stats ? this.udp.stats[k] : t[k]),
+      ownKeys: (t) => [...Reflect.ownKeys(t), ...Object.keys(this.udp.stats)],
+      getOwnPropertyDescriptor: (t, k) =>
+        k in this.udp.stats ? { value: this.udp.stats[k], enumerable: true, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k),
+    });
+  }
+
+  /** Open/close UDP listeners for routes with udp on. */
+  syncUdpPorts(ports) {
+    this.udp.listenHost = this.listenHost;
+    this.udp.sync(ports);
   }
 
   _makeServer() {
@@ -157,6 +173,7 @@ class Gateway {
 
   close(cb) {
     clearInterval(this._retryTimer);
+    this.udp.close();
     const extra = [...this.listeners.values()].filter((e) => !e.main);
     for (const e of extra) e.server.close();
     this.listeners.clear();

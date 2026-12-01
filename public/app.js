@@ -1433,7 +1433,7 @@
   }
   function dgJoinNote(r) {
     const of = r.ip ? ` of ${r.ip}` : '';
-    const tcp = r.mode === 'any' ? '; other TCP (web maps, Votifier…) too' : '';
+    const tcp = (r.mode === 'any' ? '; other TCP (web maps, Votifier…) too' : '') + (r.udp ? '; UDP (Bedrock, voice chat) too' : '');
     if (r.host && r.port) return `only this domain on ${dgIsRange(r.port) ? 'these ports' : `port ${r.port}`}${of}`;
     if (r.host) return r.ip ? `this domain, on ${r.ip}` : 'this domain, on any DreamGate port';
     if (dgIsRange(r.port)) return `any port in the range${of}${r.samePort ? ' → the same port on the server' : ''}${tcp}`;
@@ -1568,6 +1568,8 @@
       el('option', { value: 'any' }, 'Minecraft + any other TCP (web maps, Votifier, plugin APIs)')
     );
     modeSel.value = existing && existing.mode === 'any' ? 'any' : 'minecraft';
+    const udpBox = el('input', { type: 'checkbox', name: 'udp', checked: Boolean(existing && existing.udp) });
+    const udpHint = el('small', { class: 'hint' });
     const preview = el('div', { class: 'note mono', style: 'margin:4px 0 0' });
     const fwHint = el('small', { class: 'hint' });
     const f = el(
@@ -1602,8 +1604,14 @@
       el(
         'div',
         { class: 'row row-2' },
-        wgField('Traffic', modeSel, 'For a whole hosting port range, pick the second option so customers\' web maps, Votifier and plugin ports work too. UDP (voice chat, Bedrock) is not forwarded.'),
-        el('div')
+        wgField('Traffic', modeSel, 'For a whole hosting port range, pick the second option so customers\' web maps, Votifier and plugin ports work too.'),
+        el(
+          'label',
+          { class: 'field' },
+          el('span', {}, 'UDP'),
+          el('span', { class: 'check', style: 'display:flex;gap:8px;align-items:center;min-height:40px' }, udpBox, 'Also forward UDP (Bedrock/Geyser, Simple Voice Chat)'),
+          udpHint
+        )
       ),
       preview,
       el(
@@ -1619,9 +1627,14 @@
       const range = dgIsRange(port);
       // a range defaults to OFF: one customer server without proxy-protocol would be unjoinable
       if (!proxyTouched) proxy.checked = !range;
-      const r = { host: v.host.trim().toLowerCase(), port, ip: v.ip, mode: v.mode, samePort: dgSamePort(v.backend) };
+      const r = { host: v.host.trim().toLowerCase(), port, ip: v.ip, mode: v.mode, udp: v.udp, samePort: dgSamePort(v.backend) };
+      udpHint.textContent = v.udp
+        ? r.host || r.ip
+          ? 'UDP matches by port only: clear the domain and pick “Any IP” to use it.'
+          : 'Each Geyser / voice-chat port in the range reaches the same port on the server. The server sees the gateway IP for UDP (no real player IP).'
+        : 'Bedrock players and voice chat need this. UDP matches by port only (no domain).';
       fwHint.textContent = port
-        ? `Allow TCP ${dgPortLabel(port)} in your provider's firewall too (ufw on the VPS is opened for you).`
+        ? `Allow ${v.udp ? 'TCP and UDP' : 'TCP'} ${dgPortLabel(port)} in your provider's firewall too (ufw on the VPS is opened for you).`
         : 'Empty = the main player port and any other port DreamGate listens on.';
       proxyHint.textContent = range
         ? 'Every Minecraft server in this range must have proxy-protocol: true (Paper) — any that doesn\'t can\'t be joined. Turn this off to skip it (servers then see the gateway IP).'
@@ -1639,7 +1652,7 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const body = { name: v.name, host: v.host, port: dgParsePort(v.port), ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol, mode: v.mode };
+      const body = { name: v.name, host: v.host, port: dgParsePort(v.port), ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol, mode: v.mode, udp: v.udp };
       if (existing) body.original = { host: existing.host, port: existing.port, ip: existing.ip };
       const r = await wgRun(`${existing ? 'Saving' : 'Adding'} route on ${gw.name}`, 'POST', `/api/dg/gateways/${gw.id}/routes`, body);
       if (r && r.ok) {
@@ -1667,7 +1680,8 @@
   }
   function dgPortsText(s) {
     const t = dgTotals(s);
-    return `${t.listening} port(s) listening${t.error ? `, ${t.error} busy` : ''}`;
+    const u = s.udpTotals;
+    return `${t.listening} TCP port(s) listening${t.error ? `, ${t.error} busy` : ''}${u && (u.listening || u.error) ? `; ${u.listening} UDP${u.error ? `, ${u.error} busy` : ''}` : ''}`;
   }
 
   // ---- live console ----
@@ -1720,6 +1734,7 @@
           el('span', { class: 'chip' }, `players connected ${s.stats ? s.stats.active : '—'}`),
           el('span', { class: 'chip' }, `joins routed ${s.stats ? s.stats.routed : '—'}`),
           el('span', { class: 'chip' }, `rejected ${s.stats ? s.stats.rejected : '—'}`),
+          s.stats && s.stats.udpSessions != null && s.udpTotals && s.udpTotals.listening ? el('span', { class: 'chip used' }, `udp sessions ${s.stats.udpSessions}`) : null,
           el('span', { class: 'chip' }, el('span', { class: 'dot ok', style: 'margin-right:6px' }), `${dgTotals(s).listening} port(s) listening`),
           dgTotals(s).error ? el('span', { class: 'chip bad' }, `${dgTotals(s).error} busy`) : null
         );
@@ -1771,6 +1786,12 @@
     chips.push(...busy.slice(0, 6).map((p) => el('span', { class: 'chip bad', title: p.error || '' }, `:${p.port} · ${p.error || p.state}`)));
     const t = dgTotals(st);
     if (busy.length > 6) chips.push(el('span', { class: 'chip bad', title: busy.map((p) => p.port).join(', ') }, `+${(t.error || busy.length) - 6} more busy`));
+    const uOk = (st.udpPorts || []).filter((p) => p.state === 'listening');
+    const uBusy = (st.udpPorts || []).filter((p) => p.state !== 'listening');
+    chips.push(...uOk.slice(0, 6).map((p) => el('span', { class: 'chip used' }, p.to > p.port ? `udp :${p.port}–${p.to} · ${p.count}` : `udp :${p.port}`)));
+    if (uOk.length > 6) chips.push(el('span', { class: 'chip used' }, `udp +${uOk.length - 6} more`));
+    chips.push(...uBusy.slice(0, 4).map((p) => el('span', { class: 'chip bad', title: p.error || '' }, `udp :${p.port} · ${p.error || p.state}`)));
+    if (uBusy.length > 4) chips.push(el('span', { class: 'chip bad' }, `udp +${uBusy.length - 4} more busy`));
     return chips;
   }
 
@@ -1802,7 +1823,7 @@
             return el(
               'tr',
               {},
-              el('td', {}, el('div', { style: 'font-weight:600' }, r.name), el('div', { class: 'muted small' }, r.mode === 'any' ? 'Minecraft + TCP' : 'Minecraft')),
+              el('td', {}, el('div', { style: 'font-weight:600' }, r.name), el('div', { class: 'muted small' }, `${r.mode === 'any' ? 'Minecraft + TCP' : 'Minecraft'}${r.udp ? ' + UDP' : ''}`)),
               el(
                 'td',
                 {},
@@ -1951,7 +1972,7 @@
           ? el(
               'div',
               { class: 'note', style: 'margin:14px 0 0' },
-              `Every route port or range must also be allowed (TCP) in the provider's firewall in front of ${gw.host}. If a port shows as listening here but players time out, that firewall is blocking it.`
+              `Every route port or range must also be allowed in the provider's firewall in front of ${gw.host} (TCP${st.routes.some((r) => r.udp) ? ', and UDP for routes with UDP on' : ''}). If a port shows as listening here but players time out, that firewall is blocking it.`
             )
           : null,
         dgOpen === `route:${gw.id}` ? dgKeepForm(`route:${gw.id}`, () => routeForm(gw)) : null,
