@@ -8,7 +8,8 @@
   "scripts": {
     "start": "node server.js",
     "build": "node tools/bundle-scripts.js",
-    "test:dreamgate": "node dreamgate/test/run.js"
+    "test:dreamgate": "node dreamgate/test/run.js",
+    "test:finance": "node test/finance.test.js"
   },
   "engines": {
     "node": "22.x"

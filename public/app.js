@@ -27,6 +27,7 @@
   };
 
   let STEPS = [];
+  let ME = { who: 'a', role: 'owner', name: null };
   let stream = null;
   let elapsedTimer = null;
   let historyTimer = null;
@@ -112,20 +113,22 @@
     try {
       const me = await api('GET', '/api/me');
       STEPS = me.steps;
+      ME = { who: me.who || 'a', role: me.role || 'owner', name: me.name };
+      document.body.classList.toggle('partner-mode', ME.role === 'partner');
     } catch {
       return showLogin();
     }
     $('#login').hidden = true;
     $('#app').hidden = false;
     route();
-    refreshBadge();
+    if (ME.role !== 'partner') refreshBadge();
   }
 
   // ---------------------------------------------------------------------------
   // Router
   // ---------------------------------------------------------------------------
   function route() {
-    const hash = location.hash || '#/deploy';
+    const hash = ME.role === 'partner' ? '#/finance' : location.hash || '#/deploy';
     const [, view, id] = hash.split('/');
     closeStream();
     clearInterval(historyTimer);
@@ -139,6 +142,7 @@
     if (view === 'tunnels') return showTunnels();
     if (view === 'gateway') return showGateways();
     if (view === 'guide') return showGuide();
+    if (view === 'finance') return showFinance();
     $('#view-deploy').hidden = false;
     updateSummary();
   }
@@ -155,7 +159,7 @@
       /* ignore */
     }
   }
-  setInterval(() => !$('#app').hidden && refreshBadge(), 15000);
+  setInterval(() => !$('#app').hidden && ME.role !== 'partner' && refreshBadge(), 15000);
 
   // ---------------------------------------------------------------------------
   // Deploy form
@@ -2000,6 +2004,432 @@
         con && con.open ? con.el : null
       );
       parts.push(card);
+    }
+    root.replaceChildren(...parts);
+  }
+
+
+  // ---------------------------------------------------------------------------
+  // Finance (owner + partner)
+  // ---------------------------------------------------------------------------
+  const FIN = { data: null, period: 'all', form: null, editing: null, filter: { type: '', person: '', q: '', deleted: false }, showSettings: false };
+  const money = (p) => {
+    const neg = p < 0;
+    const v = Math.abs(p) / 100;
+    return `${neg ? '−' : ''}₹${v.toLocaleString('en-IN', { minimumFractionDigits: v % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+  };
+  const today = () => {
+    const d = new Date();
+    return new Date(d.getTime() - d.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
+  };
+  const monthName = (ym) => new Date(`${ym}-01T00:00:00`).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' });
+  const TYPE_LABEL = { expense: 'Expense', income: 'Payment received', transfer: 'Transfer' };
+
+  function finPeriodRange(key) {
+    if (key === 'all') return {};
+    if (/^\d{4}-\d{2}$/.test(key)) {
+      const [y, m] = key.split('-').map(Number);
+      const last = new Date(y, m, 0).getDate();
+      return { from: `${key}-01`, to: `${key}-${String(last).padStart(2, '0')}` };
+    }
+    if (/^\d{4}$/.test(key)) return { from: `${key}-01-01`, to: `${key}-12-31` };
+    return {};
+  }
+  function finPeriodLabel(key) {
+    if (key === 'all') return 'all time';
+    if (/^\d{4}-\d{2}$/.test(key)) return monthName(key);
+    return key;
+  }
+
+  async function showFinance() {
+    $('#view-finance').hidden = false;
+    await loadFinance();
+  }
+
+  async function loadFinance() {
+    const r = finPeriodRange(FIN.period);
+    const q = new URLSearchParams();
+    if (r.from) q.set('from', r.from);
+    if (r.to) q.set('to', r.to);
+    try {
+      const res = await api('GET', `/api/finance?${q}`);
+      FIN.data = res.result;
+    } catch {
+      return;
+    }
+    renderFinPeriods();
+    renderFinance();
+  }
+
+  function renderFinPeriods() {
+    const sel = $('#fin-period');
+    const months = new Set(FIN.data.entries.filter((e) => !e.deleted).map((e) => e.date.slice(0, 7)));
+    months.add(today().slice(0, 7));
+    const years = new Set([...months].map((m) => m.slice(0, 4)));
+    const opts = [['all', 'All time'], ...[...years].sort().reverse().map((y) => [y, `Year ${y}`]), ...[...months].sort().reverse().map((m) => [m, monthName(m)])];
+    sel.replaceChildren(...opts.map(([v, t]) => el('option', { value: v }, t)));
+    sel.value = FIN.period;
+  }
+  $('#fin-period').addEventListener('change', (e) => {
+    FIN.period = e.target.value;
+    loadFinance();
+  });
+  $('#fin-add-btn').addEventListener('click', () => {
+    FIN.editing = null;
+    FIN.form = { type: 'expense', person: ME.who };
+    renderFinance();
+    setTimeout(() => $('#fin-form input[name="amount"]') && $('#fin-form input[name="amount"]').focus(), 30);
+  });
+
+  function finForm() {
+    const d = FIN.data;
+    const names = d.settings.names;
+    const init = FIN.form;
+    const editing = FIN.editing ? d.entries.find((e) => e.id === FIN.editing) : null;
+    const v = editing ? { ...editing, amount: editing.amount / 100 } : { date: today(), ...init };
+    let type = v.type || 'expense';
+    const typeBtns = el('div', { class: 'fin-seg', role: 'tablist' });
+    const personSel = el('select', { name: 'person' });
+    const catSel = el('select', { name: 'category' });
+    const personLabel = el('span', {});
+    const noteHint = el('small', { class: 'hint' });
+    const f = el(
+      'form',
+      { class: 'card glass fin-form', id: 'fin-form', novalidate: true },
+      el('div', { class: 'card-title' }, editing ? 'Edit entry' : 'Add an entry'),
+      typeBtns,
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Amount (₹)', wgInput('amount', { inputmode: 'decimal', class: 'mono', placeholder: '1500', value: v.amount != null ? String(v.amount) : '' })),
+        wgField('Date', wgInput('date', { type: 'date', value: v.date })),
+        el('label', { class: 'field' }, personLabel, personSel)
+      ),
+      el('div', { class: 'row row-2' }, wgField('Category', catSel), wgField('Note', wgInput('note', { value: v.note || '', maxlength: 300 }), noteHint)),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, editing ? 'Save changes' : 'Add entry'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { FIN.form = null; FIN.editing = null; renderFinance(); } }, 'Cancel')
+      )
+    );
+    const sync = () => {
+      typeBtns.replaceChildren(
+        ...['expense', 'income', 'transfer'].map((t) =>
+          el('button', { type: 'button', class: `fin-seg-btn${t === type ? ' on' : ''}`, role: 'tab', 'aria-selected': String(t === type), onclick: () => { type = t; sync(); } }, TYPE_LABEL[t])
+        )
+      );
+      const keepP = personSel.value || v.person || ME.who;
+      if (type === 'transfer') {
+        personLabel.textContent = 'Direction';
+        personSel.replaceChildren(el('option', { value: 'a' }, `${names.a} paid ${names.b}`), el('option', { value: 'b' }, `${names.b} paid ${names.a}`));
+      } else {
+        personLabel.textContent = type === 'expense' ? 'Paid by' : 'Received by';
+        personSel.replaceChildren(el('option', { value: 'a' }, names.a), el('option', { value: 'b' }, names.b));
+      }
+      personSel.value = keepP;
+      const keepC = catSel.value || v.category;
+      catSel.replaceChildren(...d.categories[type].map((c) => el('option', { value: c }, c)));
+      if (d.categories[type].includes(keepC)) catSel.value = keepC;
+      noteHint.textContent =
+        type === 'income' ? 'Who paid: customer name, Discord tag or invoice number.' : type === 'expense' ? 'What it was for, e.g. “InServers mt1 – December”.' : 'e.g. “UPI settlement”.';
+    };
+    sync();
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const val = { ...wgFormValues(f), type };
+      const btn = $('button[type=submit]', f);
+      btn.disabled = true;
+      try {
+        if (editing) await api('PUT', `/api/finance/entries/${editing.id}`, val);
+        else await api('POST', '/api/finance/entries', val);
+        toast(editing ? 'Entry updated' : 'Entry added');
+        FIN.form = null;
+        FIN.editing = null;
+        await loadFinance();
+      } catch (err) {
+        if (err.data && err.data.fields) markErrors(f, err.data.fields);
+        else toast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+    return f;
+  }
+
+  function finSettings() {
+    const s = FIN.data.settings;
+    const pw = wgPwInput('partnerPassword');
+    const f = el(
+      'form',
+      { class: 'card glass fin-form', novalidate: true },
+      el('div', { class: 'card-title' }, 'Finance settings'),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Your name', wgInput('nameA', { value: s.names.a })),
+        wgField('Partner’s name', wgInput('nameB', { value: s.names.b })),
+        wgField(`Your share of profit (%)`, wgInput('splitA', { type: 'number', min: 0, max: 100, step: '0.5', value: s.splitA }), `Partner gets the rest (${s.splitB}% now).`)
+      ),
+      el(
+        'div',
+        { class: 'row row-2' },
+        wgField(
+          s.partnerLogin ? 'New partner password' : 'Partner password',
+          pw,
+          s.partnerLogin
+            ? 'Partner login is ON. Enter a new one to change it (signs them out), or remove it below.'
+            : 'Your partner signs in on this same page with this password and sees ONLY Finance.'
+        ),
+        el('div')
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save settings'),
+        s.partnerLogin
+          ? el('button', { class: 'btn btn-danger', type: 'button', onclick: async () => {
+              if (!confirm(`Remove ${s.names.b}’s login? They’re signed out right away.`)) return;
+              await api('PUT', '/api/finance/settings', { removePartnerLogin: true });
+              toast('Partner login removed');
+              await loadFinance();
+            } }, 'Remove partner login')
+          : null,
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { FIN.showSettings = false; renderFinance(); } }, 'Close')
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      if (!v.partnerPassword) delete v.partnerPassword;
+      try {
+        await api('PUT', '/api/finance/settings', v);
+        toast(v.partnerPassword ? 'Saved — partner password set' : 'Settings saved');
+        FIN.showSettings = false;
+        await loadFinance();
+      } catch (err) {
+        if (err.data && err.data.fields) markErrors(f, err.data.fields);
+        else toast(err.message);
+      }
+    });
+    return f;
+  }
+
+  function finPersonCard(key) {
+    const s = FIN.data.summary;
+    const p = s.people[key];
+    const per = finPeriodLabel(FIN.period);
+    const status =
+      p.balance > 0
+        ? el('div', { class: 'fin-bal owed' }, `Is owed ${money(p.balance)}`)
+        : p.balance < 0
+          ? el('div', { class: 'fin-bal owes' }, `Owes ${money(-p.balance)}`)
+          : el('div', { class: 'fin-bal even' }, 'All square');
+    const row = (k, v, cls = '') => el('div', { class: `fin-row ${cls}` }, el('span', {}, k), el('b', {}, v));
+    return el(
+      'div',
+      { class: `card glass fin-person${key === ME.who ? ' me' : ''}` },
+      el('div', { class: 'fin-person-head' }, el('h3', {}, p.name, key === ME.who ? el('span', { class: 'chip main', style: 'margin-left:8px' }, 'you') : null), el('span', { class: 'chip' }, `${p.split}% share`)),
+      el('div', { class: 'fin-sub' }, per),
+      row('Payments received', money(p.received), 'pos'),
+      row('Expenses paid', money(p.spent), 'neg'),
+      row('Their share of profit', money(p.share), p.share < 0 ? 'neg' : 'pos'),
+      el('div', { class: 'fin-sub', style: 'margin-top:12px' }, 'For settling up (all time)'),
+      row('Business money they hold', money(p.cash)),
+      row('Fair share of all profit', money(p.allShare)),
+      status
+    );
+  }
+
+  function renderFinance() {
+    const root = $('#fin');
+    if (!root || !FIN.data) return;
+    const d = FIN.data;
+    const s = d.summary;
+    const names = d.settings.names;
+    const per = finPeriodLabel(FIN.period);
+    const parts = [];
+
+    if (FIN.form || FIN.editing) parts.push(finForm());
+    if (FIN.showSettings && ME.role === 'owner') parts.push(finSettings());
+
+    // totals
+    const stat = (label, val, cls, sub) => el('div', { class: `card glass fin-stat ${cls || ''}` }, el('span', {}, label), el('b', {}, val), sub ? el('small', {}, sub) : null);
+    parts.push(
+      el(
+        'div',
+        { class: 'fin-stats' },
+        stat('Money in', money(s.income), 'pos', `Payments received · ${per}`),
+        stat('Money out', money(s.expense), 'neg', `Expenses · ${per}`),
+        stat(s.profit >= 0 ? 'Profit' : 'Loss', money(s.profit), s.profit >= 0 ? 'pos big' : 'neg big', `Hosting ${s.profit >= 0 ? 'profit' : 'loss'} · ${per}`)
+      )
+    );
+
+    // settle-up
+    if (s.settle) {
+      parts.push(
+        el(
+          'div',
+          { class: 'card glass fin-settle' },
+          el('div', {}, el('b', {}, `${names[s.settle.from]} should pay ${names[s.settle.to]} ${money(s.settle.amount)}`), el('div', { class: 'muted small' }, 'to split all profit so far by your shares. Record it once the money is sent.')),
+          el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => {
+            FIN.editing = null;
+            FIN.form = { type: 'transfer', person: s.settle.from, amount: s.settle.amount / 100, note: 'Settlement' };
+            renderFinance();
+            window.scrollTo({ top: 0, behavior: 'smooth' });
+          } }, 'Record settlement')
+        )
+      );
+    } else if (d.entries.some((e) => !e.deleted)) {
+      parts.push(el('div', { class: 'card glass fin-settle even' }, el('b', {}, 'You’re all square'), el('span', { class: 'muted small' }, 'Nobody owes anybody: profit is split exactly by your shares.')));
+    }
+
+    parts.push(el('div', { class: 'fin-people' }, finPersonCard('a'), finPersonCard('b')));
+
+    // ledger
+    const F = FIN.filter;
+    const term = F.q.trim().toLowerCase();
+    const rows = d.entries.filter(
+      (e) =>
+        (F.deleted || !e.deleted) &&
+        (!F.type || e.type === F.type) &&
+        (!F.person || e.person === F.person) &&
+        (!term || `${e.note} ${e.category} ${money(e.amount)}`.toLowerCase().includes(term)) &&
+        (FIN.period === 'all' || (() => { const r = finPeriodRange(FIN.period); return e.date >= r.from && e.date <= r.to; })())
+    );
+    const filters = el(
+      'div',
+      { class: 'fin-filters' },
+      el('select', { onchange: (e) => { F.type = e.target.value; renderFinance(); } }, el('option', { value: '' }, 'All types'), ...['expense', 'income', 'transfer'].map((t) => el('option', { value: t, selected: F.type === t }, TYPE_LABEL[t]))),
+      el('select', { onchange: (e) => { F.person = e.target.value; renderFinance(); } }, el('option', { value: '' }, 'Both partners'), el('option', { value: 'a', selected: F.person === 'a' }, names.a), el('option', { value: 'b', selected: F.person === 'b' }, names.b)),
+      el('input', { type: 'search', placeholder: 'Search notes…', value: F.q, oninput: (e) => { F.q = e.target.value; renderFinance(); const i = $('.fin-filters input[type=search]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }),
+      el('label', { class: 'fin-check' }, el('input', { type: 'checkbox', checked: F.deleted, onchange: (e) => { F.deleted = e.target.checked; renderFinance(); } }), 'Show deleted')
+    );
+    const who = (k) => names[k] || k;
+    const tr = rows.map((e) => {
+      const sign = e.type === 'income' ? '+' : e.type === 'expense' ? '−' : '';
+      const meta = [`added by ${who(e.createdBy)} · ${new Date(e.createdAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`];
+      if (e.updatedBy) meta.push(`edited by ${who(e.updatedBy)}`);
+      if (e.deleted) meta.push(`deleted by ${who(e.deletedBy)}`);
+      return el(
+        'tr',
+        { class: e.deleted ? 'deleted' : '' },
+        el('td', { class: 'mono' }, new Date(`${e.date}T00:00:00`).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' })),
+        el('td', {}, el('span', { class: `fin-type ${e.type}` }, TYPE_LABEL[e.type])),
+        el('td', {}, e.type === 'transfer' ? `${who(e.person)} → ${who(e.person === 'a' ? 'b' : 'a')}` : who(e.person)),
+        el('td', {}, el('div', {}, e.note || '—'), el('div', { class: 'muted small' }, `${e.category} · ${meta.join(' · ')}`)),
+        el('td', { class: `mono fin-amt ${e.type}` }, `${sign}${money(e.amount)}`),
+        el(
+          'td',
+          { class: 'actions' },
+          e.deleted
+            ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: async () => { await api('POST', `/api/finance/entries/${e.id}/restore`); toast('Entry restored'); loadFinance(); } }, 'Restore')
+            : [
+                el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { FIN.form = null; FIN.editing = e.id; renderFinance(); window.scrollTo({ top: 0, behavior: 'smooth' }); } }, 'Edit'),
+                el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: async () => {
+                  if (!confirm(`Delete this ${TYPE_LABEL[e.type].toLowerCase()} of ${money(e.amount)}?\n\nIt stops counting in the totals, but stays in the log (you can restore it with “Show deleted”).`)) return;
+                  await api('DELETE', `/api/finance/entries/${e.id}`);
+                  toast('Entry deleted');
+                  loadFinance();
+                } }, 'Delete'),
+              ]
+        )
+      );
+    });
+    parts.push(
+      el(
+        'div',
+        { class: 'card glass fin-block' },
+        el('div', { class: 'fin-block-head' }, el('h2', {}, 'All entries'), el('span', { class: 'muted small' }, `${rows.length} shown`)),
+        filters,
+        rows.length
+          ? el('div', { class: 'g-tw' }, el('table', { class: 'nodes fin-table' }, el('thead', {}, el('tr', {}, ['Date', 'Type', 'Who', 'Details', 'Amount', ''].map((h) => el('th', {}, h)))), el('tbody', {}, tr)))
+          : el('p', { class: 'muted small' }, d.entries.length ? 'No entries match.' : 'Nothing recorded yet. Click “Add entry” to record your first expense or payment.')
+      )
+    );
+
+    // month by month
+    if (s.monthly.length) {
+      parts.push(
+        el(
+          'div',
+          { class: 'card glass fin-block' },
+          el('div', { class: 'fin-block-head' }, el('h2', {}, 'Month by month')),
+          el(
+            'div',
+            { class: 'g-tw' },
+            el(
+              'table',
+              { class: 'nodes fin-table' },
+              el('thead', {}, el('tr', {}, ['Month', 'Money in', 'Money out', 'Profit / loss', `${names.a}’s share`, `${names.b}’s share`].map((h) => el('th', {}, h)))),
+              el(
+                'tbody',
+                {},
+                s.monthly.map((m) =>
+                  el(
+                    'tr',
+                    {},
+                    el('td', {}, monthName(m.month)),
+                    el('td', { class: 'mono fin-amt income' }, money(m.income)),
+                    el('td', { class: 'mono fin-amt expense' }, money(m.expense)),
+                    el('td', { class: `mono fin-amt ${m.profit >= 0 ? 'income' : 'expense'}` }, money(m.profit)),
+                    el('td', { class: 'mono' }, money(m.shareA)),
+                    el('td', { class: 'mono' }, money(m.shareB))
+                  )
+                )
+              )
+            )
+          )
+        )
+      );
+    }
+
+    // where the money goes
+    if (s.byCategory.length) {
+      const max = s.byCategory[0][1] || 1;
+      parts.push(
+        el(
+          'div',
+          { class: 'card glass fin-block' },
+          el('div', { class: 'fin-block-head' }, el('h2', {}, 'Where the money goes'), el('span', { class: 'muted small' }, per)),
+          el('div', { class: 'fin-bars' }, s.byCategory.map(([c, v]) => el('div', { class: 'fin-bar' }, el('span', {}, c), el('div', { class: 'fin-track' }, el('i', { style: `width:${Math.max(2, (v / max) * 100)}%` })), el('b', { class: 'mono' }, money(v)))))
+        )
+      );
+    }
+
+    // activity log
+    parts.push(
+      el(
+        'div',
+        { class: 'card glass fin-block' },
+        el('div', { class: 'fin-block-head' }, el('h2', {}, 'Activity log'), el('span', { class: 'muted small' }, 'every add, edit and delete, newest first')),
+        d.log.length
+          ? el(
+              'ul',
+              { class: 'fin-log' },
+              d.log.map((l) =>
+                el(
+                  'li',
+                  {},
+                  el('span', { class: `fin-dot ${l.action}` }),
+                  el('div', {}, el('div', {}, l.text), l.before ? el('div', { class: 'muted small' }, `Changed: ${l.changed.map((k) => `${k} was ${k === 'amount' ? money(l.before[k]) : k === 'person' ? who(l.before[k]) : l.before[k]}`).join(', ')}`) : null),
+                  el('time', { class: 'muted small mono' }, new Date(l.at).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }))
+                )
+              )
+            )
+          : el('p', { class: 'muted small' }, 'No activity yet.')
+      )
+    );
+
+    if (ME.role === 'owner' && !FIN.showSettings) {
+      parts.push(
+        el(
+          'div',
+          { class: 'fin-foot' },
+          el('span', { class: 'muted small' }, `${names.a} ${d.settings.splitA}% · ${names.b} ${d.settings.splitB}% · partner login ${d.settings.partnerLogin ? 'on' : 'off'}`),
+          el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { FIN.showSettings = true; renderFinance(); window.scrollTo({ top: 0, behavior: 'smooth' }); } }, 'Finance settings')
+        )
+      );
     }
     root.replaceChildren(...parts);
   }

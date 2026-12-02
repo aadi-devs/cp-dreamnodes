@@ -68,6 +68,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg>
           Setup guide
         </a>
+        <div class="nav-label" style="margin-top:18px">Business</div>
+        <a href="#/finance" data-nav="finance">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>
+          Finance
+        </a>
       </nav>
       <div class="sidebar-foot">
         <a class="nav-ext" href="https://panel.dreamnodes.cloud" target="_blank" rel="noopener">
@@ -381,6 +386,22 @@
           </div>
           <div class="terminal mono act-log" id="wg-activity-log" style="height:auto;max-height:340px"></div>
         </div>
+      </section>
+
+      <!-- ============ FINANCE (owner + partner) ============ -->
+      <section id="view-finance" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Business</div>
+            <h1>Finance</h1>
+            <p class="muted">Both partners record what they spend on the hosting and the payments they receive. This page works out the profit or loss, each person's share, and who owes whom. Every change is logged.</p>
+          </div>
+          <div class="fin-head-actions">
+            <select id="fin-period" aria-label="Period"></select>
+            <button class="btn btn-primary" id="fin-add-btn" type="button">Add entry</button>
+          </div>
+        </header>
+        <div id="fin"></div>
       </section>
 
       <!-- ============ SETUP GUIDE (owner only; content loads from /api/guide after login) ============ -->

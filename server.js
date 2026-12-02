@@ -14,6 +14,7 @@ const { createStore } = require('./lib/store');
 const wg = require('./lib/wireguard');
 const dg = require('./lib/dreamgate');
 const guide = require('./lib/guide');
+const finance = require('./lib/finance');
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -47,15 +48,24 @@ function safeEqual(a, b) {
 function sign(v) {
   return crypto.createHmac('sha256', SESSION_SECRET).update(v).digest('base64url');
 }
-function makeToken() {
-  const exp = String(Date.now() + SESSION_TTL);
-  return `${exp}.${sign(exp)}`;
+// who: 'a' = owner (ADMIN_PASSWORD, full access), 'b' = partner (own password, Finance only).
+// ver: the partner password version, so changing/removing it signs the partner out.
+function makeToken(who = 'a', ver = 0) {
+  const body = `${Date.now() + SESSION_TTL}.${who}.${ver}`;
+  return `${body}.${sign(body)}`;
 }
+/** -> { who, ver } or null */
 function validToken(token) {
-  if (!token) return false;
-  const [exp, sig] = token.split('.');
-  if (!exp || !sig || Number(exp) < Date.now()) return false;
-  return safeEqual(sig, sign(exp));
+  if (!token) return null;
+  const parts = token.split('.');
+  if (parts.length === 2) {
+    // sessions from before partner logins: owner
+    const [exp, sig] = parts;
+    return Number(exp) >= Date.now() && safeEqual(sig, sign(exp)) ? { who: 'a', ver: 0 } : null;
+  }
+  const [exp, who, ver, sig] = parts;
+  if (!sig || Number(exp) < Date.now() || !['a', 'b'].includes(who)) return null;
+  return safeEqual(sig, sign(`${exp}.${who}.${ver}`)) ? { who, ver: Number(ver) } : null;
 }
 function getCookie(req, name) {
   for (const part of (req.headers.cookie || '').split(';')) {
@@ -135,17 +145,20 @@ app.post(
     const ip = req.ip;
     if (rateLimited(ip)) return res.status(429).json({ error: 'Too many attempts. Try again in 15 minutes.' });
     const pw = typeof req.body.password === 'string' ? req.body.password : '';
-    if (!safeEqual(pw, ADMIN_PASSWORD)) {
+    let token = null;
+    if (safeEqual(pw, ADMIN_PASSWORD)) token = makeToken('a');
+    else {
+      const ver = await finance.verifyPartner(store, pw).catch(() => null);
+      if (ver !== null) token = makeToken('b', ver);
+    }
+    if (!token) {
       attempts.get(ip).push(Date.now());
       await new Promise((r) => setTimeout(r, 400));
       return res.status(401).json({ error: 'Wrong password' });
     }
     attempts.delete(ip);
     const secure = req.secure ? '; Secure' : '';
-    res.setHeader(
-      'Set-Cookie',
-      `dn_session=${encodeURIComponent(makeToken())}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}`
-    );
+    res.setHeader('Set-Cookie', `dn_session=${encodeURIComponent(token)}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}${secure}`);
     res.json({ ok: true });
   })
 );
@@ -156,12 +169,51 @@ app.post('/api/logout', (_req, res) => {
 });
 
 // Everything below needs a session.
-app.use('/api', (req, res, next) => {
-  if (!validToken(getCookie(req, 'dn_session'))) return res.status(401).json({ error: 'Not logged in' });
-  next();
-});
+app.use(
+  '/api',
+  wrap(async (req, res, next) => {
+    const t = validToken(getCookie(req, 'dn_session'));
+    if (!t) return res.status(401).json({ error: 'Not logged in' });
+    if (t.who === 'b') {
+      // partner: only while their password is still the current one, and only Finance
+      const s = await finance.getSettings(store);
+      if (!s.partnerHash || s.partnerVer !== t.ver) return res.status(401).json({ error: 'Not logged in' });
+      const allowed = req.path === '/me' || (req.path.startsWith('/finance') && !req.path.startsWith('/finance/settings'));
+      if (!allowed) return res.status(403).json({ error: 'Your login only has access to Finance.' });
+    }
+    req.who = t.who;
+    next();
+  })
+);
 
-app.get('/api/me', (_req, res) => res.json({ ok: true, steps: STEPS, storage: store.kind }));
+app.get(
+  '/api/me',
+  wrap(async (req, res) => {
+    const s = await finance.getSettings(store).catch(() => null);
+    res.json({ ok: true, steps: STEPS, storage: store.kind, who: req.who, role: req.who === 'a' ? 'owner' : 'partner', name: s ? s.names[req.who] : null });
+  })
+);
+
+// ---- Finance (owner + partner) ----
+const finRoute = (fn) =>
+  wrap(async (req, res) => {
+    try {
+      res.json({ ok: true, result: await fn(req) });
+    } catch (e) {
+      if (e instanceof finance.FinError) return res.status(e.status).json({ ok: false, error: e.message, fields: e.fields });
+      throw e;
+    }
+  });
+const period = (q) => ({
+  from: /^\d{4}-\d{2}-\d{2}$/.test(q.from || '') ? q.from : undefined,
+  to: /^\d{4}-\d{2}-\d{2}$/.test(q.to || '') ? q.to : undefined,
+});
+app.get('/api/finance', finRoute((req) => finance.overview(store, period(req.query))));
+app.post('/api/finance/entries', finRoute((req) => finance.addEntry(store, req.who, req.body || {})));
+app.put('/api/finance/entries/:id', finRoute((req) => finance.editEntry(store, req.who, req.params.id, req.body || {})));
+app.delete('/api/finance/entries/:id', finRoute((req) => finance.deleteEntry(store, req.who, req.params.id)));
+app.post('/api/finance/entries/:id/restore', finRoute((req) => finance.deleteEntry(store, req.who, req.params.id, true)));
+app.put('/api/finance/settings', finRoute((req) => finance.updateSettings(store, req.who, req.body || {})));
 
 // Owner-only setup guide (served behind the login, never as a public file)
 app.get('/api/guide', (_req, res) => res.json({ html: guide.html }));
