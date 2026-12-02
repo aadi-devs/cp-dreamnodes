@@ -16,6 +16,7 @@
 //       domain routing), and anything else (web maps, Votifier, plugin APIs…) is forwarded
 //       as plain TCP. Hostless routes only (other protocols carry no Minecraft domain).
 //
+// udpProxyProtocol: true — send Bedrock players' real IP to Geyser (PROXY v2 on UDP).
 // udp: true — also forward UDP on the route's ports (Bedrock/Geyser, Simple Voice Chat).
 //       UDP has no domain and DreamGate can't see which front IP it arrived on, so UDP
 //       routes match by port (or range) only.
@@ -163,6 +164,7 @@ class RouteTable extends EventEmitter {
         mode,
         udp: udp && Boolean(ports) && !host && !ip,
       };
+      route.udpProxyProtocol = route.udp && Boolean(r.udpProxyProtocol);
       route.wildSuffix = host.startsWith('*.') ? host.slice(1) : null; // "*.x" -> ".x"
       route.score = (ports ? (isRange ? 1 : 16) : 0) + (ip ? 8 : 0) + (host ? (route.wildSuffix ? 2 : 4) : 0);
       routes.push(route);

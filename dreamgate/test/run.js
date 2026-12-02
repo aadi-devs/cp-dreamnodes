@@ -544,6 +544,82 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
   solo.close();
   udpNode.forEach((n) => n.sock.close());
 
+  // 13. Bedrock real IP: PROXY v2 (DGRAM) on the first datagram, as Geyser's RakNet library expects.
+  //     The fake Geyser below follows CloudburstMC RakProxyServerHandler: unknown sender without a
+  //     header -> ignored; header -> remember sender->client address (expires after silence) and
+  //     strip it; known sender -> pass through as is.
+  const MAGIC = Buffer.from('00ffff00fefefefefdfdfdfd12345678', 'hex');
+  const unconnectedPing = Buffer.concat([Buffer.from([0x01]), Buffer.alloc(8), MAGIC, Buffer.alloc(8)]);
+  const frame = Buffer.from([0x84, 0x00, 0x00, 0x01, 0x40, 0x00, 0x10, 0xaa]); // a connected RakNet frame
+  const voice = Buffer.from([0xff, 0x01, 0x02, 0x03, 0x04]); // Simple Voice Chat packets start with 0xFF
+  const G = await freeRun(2);
+  const geyser = { sock: dgram.createSocket('udp4'), map: new Map(), headers: [], ignored: 0, raw: [] };
+  const GEYSER_FORGET_MS = 600;
+  geyser.sock.on('message', (m, r) => {
+    const sender = `${r.address}:${r.port}`;
+    const known = geyser.map.get(sender);
+    const hasHeader = m.length >= 16 && m.subarray(0, 12).equals(PROXY_SIG);
+    if (known && Date.now() - known.last < GEYSER_FORGET_MS) {
+      known.last = Date.now();
+      geyser.raw.push(m);
+      return geyser.sock.send(Buffer.concat([Buffer.from(`GEYSER:${known.ip}:`), m.subarray(0, 1)]), r.port, r.address);
+    }
+    if (!hasHeader) {
+      if (m[0] === 0xff) { geyser.raw.push(m); return geyser.sock.send('VOICE-OK', r.port, r.address); } // voice-chat stand-in
+      geyser.ignored += 1;
+      return;
+    }
+    const len = m.readUInt16BE(14);
+    const hdr = m.subarray(0, 16 + len);
+    geyser.headers.push(hdr);
+    const ip = [...hdr.subarray(16, 20)].join('.');
+    geyser.map.set(sender, { ip, last: Date.now() });
+    const payload = m.subarray(16 + len);
+    geyser.raw.push(payload);
+    geyser.sock.send(Buffer.concat([Buffer.from(`GEYSER:${ip}:`), payload.subarray(0, 1)]), r.port, r.address);
+  });
+  await new Promise((r) => geyser.sock.bind(G, '127.0.0.2', r));
+  gateway.udp.opts.udpProxiedIdleMs = 400; // shorter than the fake Geyser's 600 ms memory, like 8 s vs 10 s
+  gateway.udp.opts.udpUnconfirmedMs = 400;
+
+  const rb = await api('POST', '/api/routes', { name: 'Bedrock', port: `${G}-${G + 1}`, backend: '127.0.0.2', udp: true, udpProxyProtocol: true, mode: 'any' });
+  check('API: UDP route with Bedrock real IP accepted', rb.status === 200 && rb.body.route.udpProxyProtocol === true);
+  await wait(250);
+
+  const bp = dgram.createSocket('udp4');
+  await new Promise((r) => bp.bind(0, '127.0.0.1', r));
+  rep = await udpAsk(G, unconnectedPing, { from: bp });
+  check('Bedrock ping reaches Geyser with the player IP', rep.length === 1 && rep[0].startsWith('GEYSER:127.0.0.1:'));
+  const h0 = geyser.headers[0];
+  check('header is PROXY v2 PROXY + UDP4 (0x21, 0x12)', h0 && h0[12] === 0x21 && h0[13] === 0x12);
+  check('header carries the player source port', h0 && h0.readUInt16BE(24) === bp.address().port);
+  check('header carries the front port', h0 && h0.readUInt16BE(26) === G);
+  check('payload after the header is the untouched ping', geyser.raw[0].equals(unconnectedPing));
+  rep = await udpAsk(G, frame, { from: bp });
+  check('next datagram of the session has no header (Geyser reuses the address)', geyser.headers.length === 1 && rep[0].startsWith('GEYSER:127.0.0.1:') && geyser.raw[geyser.raw.length - 1].equals(frame));
+
+  // voice chat on the same port range gets no header
+  rep = await udpAsk(G, voice);
+  check('voice chat on the same range gets no PROXY header', rep[0] === 'VOICE-OK' && geyser.headers.length === 1);
+
+  // silence longer than Geyser remembers -> DreamGate opens a fresh session with a new header
+  await wait(gateway.udp.opts.udpProxiedIdleMs + gateway.udp.opts.udpSweepMs + 200);
+  rep = await udpAsk(G, frame, { from: bp });
+  check('after a silence, a connected frame starts a fresh session with a new header', geyser.headers.length === 2 && rep.length === 1 && geyser.ignored === 0);
+
+  // route without Bedrock real IP -> no header, so a proxy-protocol Geyser would ignore it
+  await api('POST', '/api/routes', { name: 'Bedrock', port: `${G}-${G + 1}`, backend: '127.0.0.2', udp: true, mode: 'any' });
+  await wait(250);
+  await udpAsk(G, unconnectedPing);
+  check('without the option, no header is sent', geyser.headers.length === 2 && geyser.ignored === 1);
+  check('isBedrock: ping yes, frame yes, voice no', (() => { const { isBedrock } = require('../lib/udp'); return isBedrock(unconnectedPing) && isBedrock(frame) && !isBedrock(voice); })());
+  const rbx = await api('POST', '/api/routes', { name: 'X', port: 5555, backend: '127.0.0.2', udpProxyProtocol: true });
+  check('Bedrock real IP is ignored on a route without UDP', rbx.status === 200 && !rbx.body.route.udpProxyProtocol);
+  await api('DELETE', '/api/routes?port=5555');
+  await api('DELETE', `/api/routes?port=${G}-${G + 1}`);
+  bp.close();
+  geyser.sock.close();
+
   console.log(`\nAll ${passed} checks passed.`);
   gateway.close();
   admin.close();

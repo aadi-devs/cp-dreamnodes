@@ -49,6 +49,7 @@ function validateRoute(body, opts = {}) {
   if (ports) route.port = ports.from === ports.to ? ports.from : portText(ports);
   if (mode === 'any') route.mode = 'any';
   if (udp) route.udp = true;
+  if (udp && body.udpProxyProtocol) route.udpProxyProtocol = true;
   return { errors, route };
 }
 
@@ -126,6 +127,7 @@ function createAdminServer(routeTable, gateway, opts = {}) {
             proxyProtocol: r.proxyProtocol,
             mode: r.mode,
             udp: Boolean(r.udp),
+            udpProxyProtocol: Boolean(r.udpProxyProtocol),
           })),
         });
       }

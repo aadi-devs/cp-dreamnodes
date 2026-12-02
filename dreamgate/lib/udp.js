@@ -10,12 +10,28 @@
 // spoofed sources (which the backend ignores) expires after a few seconds, and sessions
 // are capped per source IP and in total, so a flood can't eat every socket.
 //
-// Limits: UDP carries no domain, so UDP routes match by port only. The backend sees the
-// gateway's IP (no PROXY header for UDP).
+// Real player IP for Bedrock ("udpProxyProtocol": true): the FIRST datagram of a session
+// gets a PROXY v2 (DGRAM) header, which Geyser reads when the gateway's IP is listed in
+// its haproxy-protocol-whitelisted-ips. Only Bedrock (RakNet) sessions get it, so Simple
+// Voice Chat on the same ports is untouched. Geyser forgets the address after 10 s of
+// silence, so these sessions are closed after 8 s of silence and start fresh (new header).
+//
+// Limits: UDP carries no domain, so UDP routes match by port only.
 
 const dgram = require('dgram');
 const net = require('net');
 const { compressPorts } = require('./routes');
+const { buildV2Header } = require('./proxyproto');
+
+// RakNet "offline message" magic — in every Bedrock unconnected ping / connection request.
+const RAKNET_MAGIC = Buffer.from('00ffff00fefefefefdfdfdfd12345678', 'hex');
+/** Is this datagram Bedrock (RakNet)? Voice chat packets start with 0xFF and never match. */
+function isBedrock(buf) {
+  if (!buf.length) return false;
+  if (buf.includes(RAKNET_MAGIC)) return true;
+  const b = buf[0];
+  return (b >= 0x80 && b <= 0x8d) || b === 0xa0 || b === 0xc0; // connected frames, NACK, ACK
+}
 
 const UDP_DEFAULTS = {
   udpIdleMs: 60000, // a confirmed session (backend has answered) closes after this much silence
@@ -24,6 +40,7 @@ const UDP_DEFAULTS = {
   udpMaxPerIp: 40,
   udpMaxPending: 64, // datagrams buffered while the backend socket is being set up
   udpSweepMs: 2000,
+  udpProxiedIdleMs: 8000, // Bedrock sessions with a PROXY header: under Geyser's 10 s address memory
 };
 
 class UdpRelay {
@@ -128,7 +145,13 @@ class UdpRelay {
     }
 
     const up = dgram.createSocket(net.isIPv6(bHost) ? 'udp6' : 'udp4');
-    s = { key, ip, up, route, last: Date.now(), confirmed: false, ready: false, pending: [msg], ended: false };
+    let first = msg;
+    const proxied = Boolean(route.udpProxyProtocol) && isBedrock(msg);
+    if (proxied) {
+      const header = buildV2Header({ address: ip, port: rinfo.port }, { address: this.listenHost === '::' ? '::' : '0.0.0.0', port: entry.port }, { udp: true });
+      first = Buffer.concat([header, msg]);
+    }
+    s = { key, ip, up, route, proxied, last: Date.now(), confirmed: false, ready: false, pending: [first], ended: false };
     entry.sessions.set(key, s);
     this.perIp.set(ip, n + 1);
     this.sessionCount += 1;
@@ -140,7 +163,7 @@ class UdpRelay {
       s.last = Date.now();
       if (!s.confirmed) {
         s.confirmed = true;
-        this.log('route', `${ip}:${rinfo.port} via udp :${entry.port} -> ${route.name} (${bHost}:${bPort})`);
+        this.log('route', `${ip}:${rinfo.port} via udp :${entry.port} -> ${route.name} (${bHost}:${bPort})${s.proxied ? ' bedrock +proxy' : ''}`);
       }
       this.stats.udpOut += 1;
       entry.socket.send(reply, rinfo.port, rinfo.address);
@@ -174,7 +197,8 @@ class UdpRelay {
     const now = Date.now();
     for (const entry of this.listeners.values()) {
       for (const s of entry.sessions.values()) {
-        const limit = s.confirmed ? this.opts.udpIdleMs : this.opts.udpUnconfirmedMs;
+        let limit = s.confirmed ? this.opts.udpIdleMs : this.opts.udpUnconfirmedMs;
+        if (s.proxied) limit = Math.min(limit, this.opts.udpProxiedIdleMs);
         if (now - s.last > limit) this._end(entry, s);
       }
     }
@@ -222,4 +246,4 @@ class UdpRelay {
   }
 }
 
-module.exports = { UdpRelay, UDP_DEFAULTS };
+module.exports = { UdpRelay, UDP_DEFAULTS, isBedrock };

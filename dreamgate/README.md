@@ -123,8 +123,14 @@ curl -X POST http://127.0.0.1:8090/api/routes -H "Authorization: Bearer <token>"
   domain routing.
 - **`"udp": true`** also forwards UDP on the same ports — Bedrock players via Geyser and
   Simple Voice Chat. Each player address gets a session to the same port on the node.
-  UDP routes match by port only (UDP has no domain), and the backend sees the gateway IP
-  for UDP. A session only stays open once the backend answers, sessions are capped per IP
+  UDP routes match by port only (UDP has no domain).
+- **`"udpProxyProtocol": true`** sends Bedrock players' real IP to Geyser: the first
+  datagram of each Bedrock session gets a PROXY v2 (UDP) header. Only RakNet (Bedrock)
+  traffic gets it, so Simple Voice Chat on the same ports is unaffected. On each Geyser,
+  list the gateway IP in `advanced` → `bedrock` → `haproxy-protocol-whitelisted-ips`
+  (older Geyser: `bedrock.enable-proxy-protocol: true` + `proxy-protocol-whitelisted-ips`).
+  Without that, Bedrock players can't join that server. Without the option, Geyser sees
+  the gateway IP for everyone. A session only stays open once the backend answers, sessions are capped per IP
   (40) and in total (20,000), so junk from spoofed sources expires within seconds.
 - **`proxyProtocol`** on a range applies to *every* Minecraft server in it: each must have
   `proxy-protocol: true`, or it can't be joined. Raw TCP never gets a PROXY header.
@@ -174,7 +180,8 @@ firewall. The gateway's outbound connections come from the front VPS IP.
 
 ## Limits (be honest about these)
 
-- **UDP is per route** (`"udp": true`, port routes only) and carries no real player IP.
+- **UDP is per route** (`"udp": true`, port routes only). Real IP over UDP is Bedrock-only
+  (Geyser); other UDP (voice chat) reaches the backend from the gateway IP.
   During a DDoS, UDP replies from the backends arrive at the gateway as inbound UDP — if
   the protection in front of the VPS filters UDP hard (as it did for WireGuard), Bedrock
   and voice chat suffer first; Java/TCP is unaffected.

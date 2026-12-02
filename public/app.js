@@ -1570,6 +1570,15 @@
     modeSel.value = existing && existing.mode === 'any' ? 'any' : 'minecraft';
     const udpBox = el('input', { type: 'checkbox', name: 'udp', checked: Boolean(existing && existing.udp) });
     const udpHint = el('small', { class: 'hint' });
+    const bedrockIp = el('input', { type: 'checkbox', name: 'udpProxyProtocol', checked: Boolean(existing && existing.udpProxyProtocol) });
+    const bedrockHint = el('small', { class: 'hint' });
+    const bedrockRow = el(
+      'label',
+      { class: 'field' },
+      el('span', {}, 'Bedrock real IP'),
+      el('span', { class: 'check', style: 'display:flex;gap:8px;align-items:center;min-height:40px' }, bedrockIp, 'Send Bedrock players\' real IP to Geyser'),
+      bedrockHint
+    );
     const preview = el('div', { class: 'note mono', style: 'margin:4px 0 0' });
     const fwHint = el('small', { class: 'hint' });
     const f = el(
@@ -1596,7 +1605,7 @@
         el(
           'label',
           { class: 'field' },
-          el('span', {}, 'Real player IP'),
+          el('span', {}, 'Java real IP'),
           el('span', { class: 'check', style: 'display:flex;gap:8px;align-items:center;min-height:40px' }, proxy, 'Send it to the server (PROXY protocol)'),
           proxyHint
         )
@@ -1613,6 +1622,7 @@
           udpHint
         )
       ),
+      el('div', { class: 'row row-2' }, bedrockRow, el('div')),
       preview,
       el(
         'div',
@@ -1631,8 +1641,12 @@
       udpHint.textContent = v.udp
         ? r.host || r.ip
           ? 'UDP matches by port only: clear the domain and pick “Any IP” to use it.'
-          : 'Each Geyser / voice-chat port in the range reaches the same port on the server. The server sees the gateway IP for UDP (no real player IP).'
+          : 'Each Geyser / voice-chat port in the range reaches the same port on the server.'
         : 'Bedrock players and voice chat need this. UDP matches by port only (no domain).';
+      bedrockRow.hidden = !v.udp;
+      bedrockHint.textContent = v.udpProxyProtocol
+        ? `Each Geyser must list ${gw.hubIps && gw.hubIps[0] ? gw.hubIps[0] : gw.host} in haproxy-protocol-whitelisted-ips (advanced → bedrock in Geyser's config), or Bedrock players can't join. Voice chat is not affected.`
+        : 'Off: Geyser sees the gateway IP for every Bedrock player, so one IP ban hits all of them.';
       fwHint.textContent = port
         ? `Allow ${v.udp ? 'TCP and UDP' : 'TCP'} ${dgPortLabel(port)} in your provider's firewall too (ufw on the VPS is opened for you).`
         : 'Empty = the main player port and any other port DreamGate listens on.';
@@ -1652,7 +1666,7 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const body = { name: v.name, host: v.host, port: dgParsePort(v.port), ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol, mode: v.mode, udp: v.udp };
+      const body = { name: v.name, host: v.host, port: dgParsePort(v.port), ip: v.ip, backend: v.backend, proxyProtocol: v.proxyProtocol, mode: v.mode, udp: v.udp, udpProxyProtocol: v.udp && v.udpProxyProtocol };
       if (existing) body.original = { host: existing.host, port: existing.port, ip: existing.ip };
       const r = await wgRun(`${existing ? 'Saving' : 'Adding'} route on ${gw.name}`, 'POST', `/api/dg/gateways/${gw.id}/routes`, body);
       if (r && r.ok) {
@@ -1831,7 +1845,12 @@
                 el('div', { class: 'muted small' }, dgJoinNote(r))
               ),
               el('td', { class: 'mono' }, r.backend, r.samePort ? el('div', { class: 'muted small', style: 'font-family:inherit' }, 'same port as joined') : null),
-              el('td', {}, el('span', { class: `chip${r.proxyProtocol ? ' main' : ''}` }, r.proxyProtocol ? 'real IP on' : 'off')),
+              el(
+                'td',
+                {},
+                el('span', { class: `chip${r.proxyProtocol ? ' main' : ''}` }, r.proxyProtocol ? 'Java: on' : 'Java: off'),
+                r.udp ? el('div', { style: 'margin-top:6px' }, el('span', { class: `chip${r.udpProxyProtocol ? ' main' : ''}` }, r.udpProxyProtocol ? 'Bedrock: on' : 'Bedrock: off')) : null
+              ),
               el(
                 'td',
                 { class: 'actions' },

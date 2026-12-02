@@ -36,11 +36,13 @@ function ipv6ToBytes(ip) {
 }
 
 /**
- * Build a PROXY v2 header for a TCP connection.
+ * Build a PROXY v2 header.
  * src/dst = { address, port }. family is inferred from the source address.
+ * opts.udp = true marks it as DGRAM (UDP) instead of STREAM (TCP) — for Bedrock/Geyser.
  * Returns a Buffer, or a LOCAL header if the address can't be parsed (never throws).
  */
-function buildV2Header(src, dst) {
+function buildV2Header(src, dst, opts = {}) {
+  const proto = opts.udp ? 0x02 : 0x01; // low nibble: 1 = STREAM, 2 = DGRAM
   let srcAddr = src.address || '';
   let dstAddr = dst.address || '';
   // Normalise v4-mapped IPv6 (::ffff:1.2.3.4) down to plain IPv4.
@@ -54,13 +56,13 @@ function buildV2Header(src, dst) {
   let fam;
   let addrBlock;
   if (v4src && v4dst) {
-    fam = 0x11; // AF_INET + STREAM
+    fam = 0x10 | proto; // AF_INET + STREAM/DGRAM
     addrBlock = Buffer.concat([v4src, v4dst, u16(src.port), u16(dst.port)]);
   } else {
     const v6src = ipv6ToBytes(srcAddr);
     const v6dst = ipv6ToBytes(dstAddr);
     if (v6src && v6dst) {
-      fam = 0x21; // AF_INET6 + STREAM
+      fam = 0x20 | proto; // AF_INET6 + STREAM/DGRAM
       addrBlock = Buffer.concat([v6src, v6dst, u16(src.port), u16(dst.port)]);
     } else {
       // Unknown — send a LOCAL command so the backend ignores addresses but still accepts.
