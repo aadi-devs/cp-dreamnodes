@@ -138,6 +138,7 @@
     if (view === 'history') return showHistory();
     if (view === 'tunnels') return showTunnels();
     if (view === 'gateway') return showGateways();
+    if (view === 'guide') return showGuide();
     $('#view-deploy').hidden = false;
     updateSummary();
   }
@@ -2001,6 +2002,48 @@
       parts.push(card);
     }
     root.replaceChildren(...parts);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Setup guide (owner only: the HTML comes from /api/guide, which needs the login)
+  // ---------------------------------------------------------------------------
+  let guideLoaded = false;
+  async function showGuide() {
+    $('#view-guide').hidden = false;
+    if (guideLoaded) return;
+    let data;
+    try {
+      data = await api('GET', '/api/guide');
+    } catch {
+      return;
+    }
+    const body = $('#g-body');
+    body.innerHTML = data.html; // trusted: our own server-side content
+    body.querySelectorAll('section').forEach((s) => s.classList.add('card', 'glass', 'g-sec'));
+    const toc = $('#g-toc');
+    const links = [...body.querySelectorAll('section')].map((s, i) => {
+      const h = s.querySelector('h2');
+      const n = String(i + 1).padStart(2, '0');
+      h.insertAdjacentHTML('afterbegin', `<span class="g-n">${n}</span>`);
+      return el('a', { href: `#${s.id}`, onclick: (e) => { e.preventDefault(); s.scrollIntoView({ behavior: 'smooth', block: 'start' }); } }, el('i', {}, n), el('span', {}, h.textContent.replace(/^\d+/, '').trim()));
+    });
+    toc.replaceChildren(el('b', {}, 'On this page'), ...links);
+    // copy buttons on code blocks
+    body.querySelectorAll('.g-code').forEach((c) => {
+      const btn = el('button', { class: 'btn btn-ghost btn-sm g-copy', type: 'button', onclick: () => copy(c.querySelector('code').textContent) }, 'Copy');
+      c.querySelector('.g-file').append(btn);
+    });
+    // highlight the section in view
+    const secs = [...body.querySelectorAll('section')];
+    const spy = () => {
+      if ($('#view-guide').hidden) return;
+      let cur = 0;
+      secs.forEach((s, i) => { if (s.getBoundingClientRect().top < innerHeight * 0.35) cur = i; });
+      links.forEach((a, i) => a.classList.toggle('on', i === cur));
+    };
+    addEventListener('scroll', spy, { passive: true });
+    spy();
+    guideLoaded = true;
   }
 
   $('#add-gateway-btn').addEventListener('click', async () => {

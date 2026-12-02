@@ -13,6 +13,7 @@ const { parseCreds, parseInstall } = require('./lib/validate');
 const { createStore } = require('./lib/store');
 const wg = require('./lib/wireguard');
 const dg = require('./lib/dreamgate');
+const guide = require('./lib/guide');
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -161,6 +162,9 @@ app.use('/api', (req, res, next) => {
 });
 
 app.get('/api/me', (_req, res) => res.json({ ok: true, steps: STEPS, storage: store.kind }));
+
+// Owner-only setup guide (served behind the login, never as a public file)
+app.get('/api/guide', (_req, res) => res.json({ html: guide.html }));
 
 app.post(
   '/api/test-connection',

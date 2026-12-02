@@ -64,6 +64,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V9l9-6 9 6v12"/><path d="M9 21v-6h6v6"/><path d="M3 13h4"/><path d="M17 13h4"/></svg>
           DreamGate
         </a>
+        <a href="#/guide" data-nav="guide">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg>
+          Setup guide
+        </a>
       </nav>
       <div class="sidebar-foot">
         <a class="nav-ext" href="https://panel.dreamnodes.cloud" target="_blank" rel="noopener">
@@ -376,6 +380,21 @@
             <button class="btn btn-ghost btn-sm act-close" type="button" id="wg-activity-close" style="margin-left:auto">Close</button>
           </div>
           <div class="terminal mono act-log" id="wg-activity-log" style="height:auto;max-height:340px"></div>
+        </div>
+      </section>
+
+      <!-- ============ SETUP GUIDE (owner only; content loads from /api/guide after login) ============ -->
+      <section id="view-guide" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Network · Owner notes</div>
+            <h1>Setup guide</h1>
+            <p class="muted">How to set up customer servers behind Dream Shield: a plain Paper server, Velocity + Paper on our hosting, and Velocity elsewhere with Paper on our hosting. Only visible when you’re logged in.</p>
+          </div>
+        </header>
+        <div class="g-doc">
+          <nav class="g-toc card glass" id="g-toc" aria-label="On this page"></nav>
+          <article class="g-body" id="g-body"><div class="card glass"><p class="muted">Loading…</p></div></article>
         </div>
       </section>
 
