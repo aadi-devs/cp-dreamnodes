@@ -396,8 +396,10 @@ app.get('/api/dg/gateways', wrap(async (_req, res) => res.json(await dg.listGate
 app.post('/api/dg/gateways', wgAction((req, log) => dg.addGateway(store, req.body || {}, log)));
 app.delete('/api/dg/gateways/:id', wgAction((req, log) => dg.removeGateway(store, req.params.id, log)));
 app.get('/api/dg/gateways/:id/state', wgAction((req) => dg.gatewayState(store, req.params.id, req.query.since)));
-app.post('/api/dg/gateways/:id/routes', wgAction((req, log) => dg.saveRoute(store, req.params.id, req.body || {}, log)));
-app.delete('/api/dg/gateways/:id/routes', wgAction((req, log) => dg.deleteRoute(store, req.params.id, req.query || {}, log)));
+// a route change on the DreamGate page also clears Protection's cached view of the gateways
+const dropShieldCache = () => store.kvDelete('sh_cache', 'live').catch(() => {});
+app.post('/api/dg/gateways/:id/routes', wgAction(async (req, log) => { await dropShieldCache(); return dg.saveRoute(store, req.params.id, req.body || {}, log); }));
+app.delete('/api/dg/gateways/:id/routes', wgAction(async (req, log) => { await dropShieldCache(); return dg.deleteRoute(store, req.params.id, req.query || {}, log); }));
 app.post('/api/dg/gateways/:id/update', wgAction((req, log) => dg.updateGateway(store, req.params.id, log)));
 app.post('/api/dg/gateways/:id/restart', wgAction((req, log) => dg.restartGateway(store, req.params.id, log)));
 app.put('/api/dg/gateways/:id/settings', wgAction((req, log) => dg.updateSettings(store, req.params.id, req.body || {}, log)));
@@ -407,7 +409,7 @@ app.get(
   '/api/shield',
   wrap(async (_req, res) => {
     try {
-      res.json(await shield.overview(store));
+      res.json(await shield.overview(store, { fresh: _req.query.fresh === '1' }));
     } catch (e) {
       if (e instanceof wg.UserError) return res.status(400).json({ error: e.message });
       throw e;
@@ -421,6 +423,10 @@ app.post('/api/shield/verify', wgAction((_req, log) => shield.verify(store, log)
 app.post('/api/shield/nodes/:id/ssh', wgAction((req, log) => shield.setNodeSsh(store, req.params.id, req.body || {}, log)));
 app.post('/api/shield/nodes/:id/protect', wgAction((req, log) => shield.protectNode(store, req.params.id, req.body || {}, log)));
 app.delete('/api/shield/nodes/:id/protect', wgAction((req, log) => shield.unprotectNode(store, req.params.id, log)));
+app.post('/api/shield/nodes/:id/adopt', wgAction((req, log) => shield.adoptNode(store, req.params.id, req.body || {}, log)));
+app.put('/api/shield/nodes/:id/address', wgAction((req, log) => shield.setNodeAddress(store, req.params.id, req.body || {}, log)));
+app.get('/api/shield/owners/:id/network', wgAction((req, log) => shield.inspectNetwork(store, req.params.id, log)));
+app.post('/api/shield/owners/:id/network', wgAction((req, log) => shield.networkSetup(store, req.params.id, req.body || {}, log)));
 app.put('/api/shield/servers/:id', wgAction((req, log) => shield.saveServer(store, req.params.id, req.body || {}, log)));
 app.post('/api/shield/servers/:id/sync', wgAction((req, log) => shield.syncServer(store, req.params.id, log)));
 app.get('/api/shield/servers/:id/check', wgAction((req, log) => shield.checkServer(store, req.params.id, log)));

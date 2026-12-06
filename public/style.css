@@ -555,3 +555,10 @@ input[type=date] { color-scheme: dark; }
 .sh-howto { margin: 6px 0 0 18px; line-height: 1.9; color: var(--text-muted); }
 .sh-howto b { color: var(--text-main); }
 @media (max-width: 1000px) { .sh-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.sh-owner > td { padding: 16px 10px 8px; border-bottom: 1px solid var(--border-subtle); background: rgba(255,255,255,.015); }
+.sh-owner-head { display: flex; align-items: center; gap: 12px; }
+.sh-avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; font: 700 14px var(--font-head); color: #fff; background: linear-gradient(135deg, rgba(0,240,255,.35), rgba(139,92,246,.45)); flex: none; }
+.sh-plan { margin: 6px 0 4px; }
+.sh-plan td { vertical-align: top; }
+.sh-plan td > div { line-height: 1.6; }
+.field .fin-check { display: flex; margin-top: 8px; }
