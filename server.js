@@ -435,7 +435,18 @@ app.get(
     res.json({ ...v, ...sh });
   })
 );
-app.post('/api/credentials/servers', wgAction((req, log) => vault.addServer(store, req.body || {}, log)));
+app.post(
+  '/api/credentials/servers',
+  wgAction(async (req, log) => {
+    const body = req.body || {};
+    const res = await vault.addServer(store, body, log);
+    // a panel server or a node is put to work right away
+    if (body.role === 'panel') await shield.setPanelLogin(store, { ref: res.ref, dir: body.dir }, log).catch((e) => log(`WARNING: saved, but not set as the panel server: ${e.message}`));
+    if (body.role === 'node' && body.pteroNodeId) await shield.setNodeLogin(store, body.pteroNodeId, { ref: res.ref }, log).catch((e) => log(`WARNING: saved, but not linked to the Pterodactyl node: ${e.message}`));
+    return res;
+  })
+);
+app.put('/api/credentials/servers/role', wgAction((req, log) => vault.setRole(store, String((req.body || {}).ref || ''), String((req.body || {}).role || ''), (req.body || {}).on !== false, log)));
 app.post('/api/credentials/servers/test', wgAction((req, log) => vault.testServer(store, String((req.body || {}).ref || ''), log)));
 app.put('/api/credentials/servers/rename', wgAction((req) => vault.renameServer(store, String((req.body || {}).ref || ''), req.body || {})));
 app.delete('/api/credentials/servers', wgAction((req, log) => vault.removeServer(store, String(req.query.ref || ''), log)));

@@ -66,6 +66,32 @@ const key = (t) => box.encrypt(`-----BEGIN KEY ${t}-----`);
   ok('a malformed Cloudflare token is refused before any request', /doesn’t look like/.test(threw));
   ok('no Cloudflare token saved yet', (await vault.cloudflareToken(store)) === null);
 
+  // ---- categories: Magic Transit VPS / Nodes / Panel ----
+  list = await vault.listServers(store);
+  ok('older logins land in the right category', at('2.27.157.201').roles.includes('shield') && at('87.76.191.230').roles.includes('node'));
+  ok('a server added here without categories gets them from what runs there', at('34.131.69.55').roles.includes('panel') && at('34.131.69.55').roles.includes('node'));
+  // taking a category off a server saved before categories existed keeps the others
+  await vault.setRole(store, 'm:srvA', 'panel', false, () => {});
+  const kept = (await store.kvGet('cred_servers', 'srvA')).roles;
+  ok('taking an older server out of one section keeps it in the others', !kept.includes('panel') && kept.includes('node') && kept.includes('shield'));
+  // the same machine as a node can be the panel too: adding it again just adds the category
+  await store.kvPut('cred_servers', 'srvA', { ...(await store.kvGet('cred_servers', 'srvA')), roles: ['node'] });
+  const again = await vault.addServer(store, { role: 'panel', host: '34.131.69.55', name: 'x' }, () => {});
+  list = await vault.listServers(store);
+  ok('adding a saved server under Panel needs no password and keeps it a node', again.existing && at('34.131.69.55').roles.sort().join() === 'node,panel');
+  threw = await vault.addServer(store, { host: '9.9.9.9', password: 'x' }, () => {}).then(() => null, (e) => e.message);
+  ok('a server must be added under a category', /Magic Transit VPS, Nodes or Panel/.test(threw));
+  // a login a tunnel already had becomes a Credentials entry without a password (unreachable here: saved anyway)
+  await store.kvPut('wg_nodes', 'n2', { id: 'n2', name: 'local', host: '127.0.0.1', sshPort: 1, sshKey: key('local') });
+  const ad = await vault.addServer(store, { role: 'node', host: '127.0.0.1' }, () => {});
+  list = await vault.listServers(store);
+  ok('re-using a tunnel’s login as a node: same key, no password, listed under Nodes', ad.ref.startsWith('m:') && at('127.0.0.1').roles.join() === 'node' && box.decrypt((await store.kvGet('cred_servers', ad.ref.slice(2))).sshKey) === '-----BEGIN KEY local-----');
+  await vault.setRole(store, ad.ref, 'node', false, () => {});
+  list = await vault.listServers(store);
+  ok('taking its last category off forgets the entry, the tunnel keeps its own login', !(await store.kvGet('cred_servers', ad.ref.slice(2))) && at('127.0.0.1').source === 'tunnel node');
+  threw = await vault.setRole(store, 'm:srvA', 'node', false, () => {}).then((x) => x, (e) => e.message);
+  ok('dropping one of two categories keeps the server', (await store.kvGet('cred_servers', 'srvA')).roles.join() === 'panel');
+
   console.log(`\nAll ${n} credentials checks passed.`);
 })().catch((e) => {
   console.error('\nTEST FAILED:', e.stack || e.message);

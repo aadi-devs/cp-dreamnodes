@@ -77,13 +77,18 @@
     return CRED;
   }
   const credOf = (ref) => ((CRED && CRED.servers) || []).find((x) => x.ref === ref) || null;
-  function credSelect(name, selected, attrs = {}) {
+  const ROLE_GROUP = { shield: 'Magic Transit / DDoS protection VPS', node: 'Nodes', panel: 'Panel' };
+  function credSelect(name, selected, attrs = {}, prefer = null) {
     const list = (CRED && CRED.servers) || [];
+    const opt = (x) => el('option', { value: x.ref, selected: x.ref === selected }, `${x.name} · ${x.host}`);
+    const first = prefer ? list.filter((x) => (x.roles || []).includes(prefer)) : [];
+    const rest = prefer ? list.filter((x) => !(x.roles || []).includes(prefer)) : list;
     return el(
       'select',
       { name, ...attrs },
       el('option', { value: '' }, list.length ? 'Pick a saved server…' : 'No saved servers: add one on the Credentials page'),
-      list.map((x) => el('option', { value: x.ref, selected: x.ref === selected }, `${x.name} · ${x.host}`))
+      prefer && first.length ? el('optgroup', { label: ROLE_GROUP[prefer] }, first.map(opt)) : null,
+      prefer && first.length && rest.length ? el('optgroup', { label: 'Other saved servers' }, rest.map(opt)) : rest.map(opt)
     );
   }
   const credHint = (text) => el('span', {}, text ? `${text} ` : '', 'Logins live on the ', el('a', { href: '#/credentials' }, 'Credentials page'), '.');
@@ -1207,7 +1212,7 @@
         { class: 'muted small', style: 'margin:-8px 0 16px' },
         'Installs WireGuard on it and turns it into the entry point for your nodes. Use a KVM VPS running Ubuntu or Debian, saved on the Credentials page.'
       ),
-      el('div', { class: 'row row-2' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('Server', credSelect('credRef'), credHint())),
+      el('div', { class: 'row row-2' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('Server', credSelect('credRef', null, {}, 'shield'), credHint())),
       el('div', { class: 'row row-2' }, wgField('WireGuard port (UDP)', wgInput('listenPort', { type: 'number', value: 51820, class: 'mono' })), wgField('Tunnel network', wgInput('subnetOctet', { type: 'number', value: 66, min: 0, max: 255, class: 'mono' }), '10.<this>.0.0/24')),
       el(
         'div',
@@ -1241,7 +1246,7 @@
       'form',
       { class: 'inline-form', novalidate: true },
       el('h3', {}, `Connect a node to ${hub.name}`),
-      el('div', { class: 'row row-2' }, wgField('Node name', wgInput('name', { placeholder: 'adv1' })), wgField('Server', credSelect('credRef'), credHint())),
+      el('div', { class: 'row row-2' }, wgField('Node name', wgInput('name', { placeholder: 'adv1' })), wgField('Server', credSelect('credRef', null, {}, 'node'), credHint())),
       el('div', { class: 'card-title', style: 'margin:6px 0 10px;font-size:14px' }, 'Public access through the hub'),
       el(
         'div',
@@ -1536,7 +1541,7 @@
 
   // ---- add gateway ----
   function gatewayForm() {
-    const source = credSelect('source');
+    const source = credSelect('source', null, {}, 'shield');
     const credsRow = el('p', { class: 'muted small' }, credHint('Pick the protected VPS.'));
     const f = el(
       'form',
@@ -2484,65 +2489,117 @@
     }
     return r;
   }
-  const SOURCE = { credentials: 'added here', 'tunnel hub': 'from a tunnel hub', 'tunnel node': 'from a tunnel node', gateway: 'from DreamGate', protection: 'from Protection' };
 
-  function crAddForm() {
-    const f = el(
+  const ROLE_INFO = {
+    shield: { title: 'Magic Transit / DDoS protection VPS', text: 'The protected VPSes players connect to. DreamGate runs on these.', add: 'Add a protection VPS', ph: 'mt1', used: 'Set up DreamGate on it from the DreamGate page.' },
+    node: { title: 'Nodes', text: 'Your Pterodactyl nodes, where the game servers run. Add as many as you like and link each one to its node in Pterodactyl.', add: 'Add a node', ph: 'google-1', used: 'Linked nodes can have their firewall locked to the shield.' },
+    panel: { title: 'Panel', text: 'The machine running the Pterodactyl panel. It can be the same machine as one of your nodes.', add: 'Add the panel machine', ph: 'panel', used: 'Used to switch the address customers see (IP aliases).' },
+  };
+  const SOURCE = { credentials: 'saved here', 'tunnel hub': 'login from a tunnel hub', 'tunnel node': 'login from a tunnel node', gateway: 'login from DreamGate', protection: 'login from Protection' };
+
+  function crAddForm(role) {
+    const info = ROLE_INFO[role];
+    const extra = [];
+    if (role === 'node' && (CRED.nodes || []).length) {
+      extra.push(wgField('Pterodactyl node', el('select', { name: 'pteroNodeId' }, el('option', { value: '' }, 'Link later'), CRED.nodes.map((n) => el('option', { value: String(n.id) }, n.name))), 'Which node in Pterodactyl this machine is.'));
+    }
+    if (role === 'panel') extra.push(wgField('Panel folder', wgInput('dir', { value: '/var/www/pterodactyl', class: 'mono' })));
+    const form = el(
       'form',
-      { class: 'card glass', novalidate: true },
-      el('div', { class: 'card-title' }, 'Add a server'),
-      el('p', { class: 'muted small' }, 'The root password is used once to install the control panel’s SSH key, then forgotten. The panel also looks at what runs there (Pterodactyl panel, Wings, DreamGate, WireGuard).'),
-      el('div', { class: 'row row-4' }, wgField('Name', wgInput('name', { placeholder: 'mt1' })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: '2.27.157.201' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' })), wgField('Root password', wgPwInput('password'))),
-      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Add server'))
+      { novalidate: true },
+      el('div', { class: 'row row-4' }, wgField('Name', wgInput('name', { placeholder: info.ph })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: role === 'shield' ? '2.27.157.201' : '34.131.69.55' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' })), wgField('Root password', wgPwInput('password'))),
+      extra.length ? el('div', { class: 'row row-2' }, extra) : null,
+      el('p', { class: 'muted small' }, 'The root password is used once to install the control panel’s SSH key and is never stored. Already saved in another section, or used by a tunnel or gateway? Just enter its IP: no password needed.'),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, info.add))
     );
-    f.addEventListener('submit', async (e) => {
+    form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const v = wgFormValues(f);
-      const r = await crRun(`Adding ${v.host || 'server'}`, 'POST', '/api/credentials/servers', v);
-      if (r && !r.ok && r.fields) markErrors(f, r.fields);
+      const v = wgFormValues(form);
+      const r = await crRun(`${info.add}: ${v.host || ''}`, 'POST', '/api/credentials/servers', { ...v, role });
+      if (r && !r.ok && r.fields) markErrors(form, r.fields);
     });
-    return f;
+    return el('details', { class: 'cr-add' }, el('summary', {}, `+ ${info.add}`), form);
   }
 
-  function crServers() {
-    const list = CRED.servers;
-    const found = (d) =>
-      d
-        ? [d.panel && 'Pterodactyl panel', d.wings && 'Wings', d.dreamgate && 'DreamGate', d.wireguard && 'WireGuard'].filter(Boolean).map((t) => el('span', { class: 'chip' }, t))
-        : [];
+  function crRow(x, role) {
+    const found = (d) => (d ? [d.panel && 'Pterodactyl panel', d.wings && 'Wings', d.dreamgate && 'DreamGate', d.wireguard && 'WireGuard'].filter(Boolean).map((t) => el('span', { class: 'chip' }, t)) : []);
+    const extra = [];
+    if (role === 'node') {
+      const refs = x.refs || [x.ref];
+      const linked = (CRED.nodes || []).find((n) => n.login && (refs.includes(n.login.ref) || n.login.host === x.host));
+      const sel = el(
+        'select',
+        {
+          onchange: (e) => {
+            const id = e.target.value;
+            if (id) crRun(`Linking ${x.name} to its Pterodactyl node`, 'PUT', `/api/credentials/nodes/${id}`, { ref: x.ref });
+            else if (linked) crRun(`Unlinking ${x.name}`, 'PUT', `/api/credentials/nodes/${linked.id}`, { ref: null });
+          },
+        },
+        el('option', { value: '' }, (CRED.nodes || []).length ? 'Not linked' : 'Connect Pterodactyl first'),
+        (CRED.nodes || []).map((n) => el('option', { value: String(n.id), selected: Boolean(linked && linked.id === n.id) }, n.name))
+      );
+      extra.push(el('td', {}, sel));
+    }
     return el(
-      'div',
-      { class: 'card glass' },
-      el('div', { class: 'card-title' }, `Servers (SSH) · ${list.length}`),
-      list.length
-        ? el(
-            'table',
-            { class: 'nodes' },
-            el('thead', {}, el('tr', {}, el('th', {}, 'Server'), el('th', {}, 'Runs'), el('th', {}, 'Used by'), el('th', {}))),
-            el(
-              'tbody',
-              {},
-              list.map((x) =>
-                el(
-                  'tr',
-                  {},
-                  el('td', {}, el('div', { style: 'font-weight:600' }, x.name), el('div', { class: 'muted small mono' }, `root@${x.host}:${x.port}`), el('div', { class: 'muted small' }, SOURCE[x.source] || x.source)),
-                  el('td', {}, el('div', { class: 'chips', style: 'margin-top:0' }, found(x.detected)), x.detected && x.detected.os ? el('div', { class: 'muted small', style: 'margin-top:4px' }, x.detected.os) : null),
-                  el('td', { class: 'small' }, x.usedBy.length ? x.usedBy.map((u) => el('div', {}, u)) : el('span', { class: 'muted' }, 'nothing yet')),
-                  el(
-                    'td',
-                    { class: 'actions' },
-                    el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => crRun(`Testing ${x.name}`, 'POST', '/api/credentials/servers/test', { ref: x.ref }) }, 'Test'),
-                    x.source === 'credentials'
-                      ? el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: () => confirm(`Forget ${x.name} (${x.host})?\n\nThe control panel’s key is removed from the server.`) && crRun(`Removing ${x.name}`, 'DELETE', `/api/credentials/servers?ref=${encodeURIComponent(x.ref)}`) }, 'Remove')
-                      : null
-                  )
-                )
-              )
+      'tr',
+      {},
+      el('td', {}, el('div', { style: 'font-weight:600' }, x.name), el('div', { class: 'muted small mono' }, `root@${x.host}:${x.port}`), el('div', { class: 'muted small' }, SOURCE[x.source] || x.source)),
+      el('td', {}, el('div', { class: 'chips', style: 'margin-top:0' }, found(x.detected)), x.detected && x.detected.os ? el('div', { class: 'muted small', style: 'margin-top:4px' }, x.detected.os) : null),
+      ...extra,
+      el('td', { class: 'small' }, x.usedBy.length ? x.usedBy.map((u) => el('div', {}, u)) : el('span', { class: 'muted' }, 'nothing yet')),
+      el(
+        'td',
+        { class: 'actions' },
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => crRun(`Testing ${x.name}`, 'POST', '/api/credentials/servers/test', { ref: x.ref }) }, 'Test'),
+        x.source === 'credentials'
+          ? el(
+              'button',
+              {
+                class: 'btn btn-danger btn-sm',
+                type: 'button',
+                onclick: () =>
+                  confirm(x.roles.length > 1 ? `Take ${x.name} out of ${ROLE_INFO[role].title}?\n\nIt stays saved in its other section.` : `Remove ${x.name} (${x.host})?\n\nThe control panel’s key is taken off the server.`) &&
+                  crRun(`Removing ${x.name} from ${ROLE_INFO[role].title}`, 'PUT', '/api/credentials/servers/role', { ref: x.ref, role, on: false }),
+              },
+              x.roles.length > 1 ? 'Take out' : 'Remove'
             )
-          )
-        : el('p', { class: 'muted' }, 'No servers yet. Add your gateways, nodes and the panel machine below.')
+          : null
+      )
     );
+  }
+
+  function crSection(role) {
+    const info = ROLE_INFO[role];
+    const list = CRED.servers.filter((x) => (x.roles || []).includes(role));
+    const head = ['Server', 'Runs', ...(role === 'node' ? ['Pterodactyl node'] : []), 'Used by', ''];
+    const parts = [el('div', { class: 'card-title' }, `${info.title} · ${list.length}`), el('p', { class: 'muted small' }, info.text, ' ', info.used)];
+    if (role === 'panel') {
+      const st = CRED.pterodactyl || {};
+      const pref = st.panelSsh && st.panelSsh.ref;
+      const cur = pref ? CRED.servers.find((x) => x.ref === pref || (x.refs || []).includes(pref)) : null;
+      const suggest = !cur && !(st.panelSsh && st.panelSsh.host) ? list.find((x) => x.detected && x.detected.panel) || (list.length === 1 ? list[0] : null) : null;
+      const sel = credSelect('panelRef', cur ? cur.ref : suggest ? suggest.ref : '', {}, 'panel');
+      const dir = wgInput('dir', { value: (st.panelSsh && st.panelSsh.dir) || '/var/www/pterodactyl', class: 'mono' });
+      parts.push(
+        el(
+          'div',
+          { class: 'row row-3', style: 'align-items:end' },
+          wgField('Pterodactyl panel runs on', sel, cur ? `In use: ${cur.name} (${cur.host})` : st.panelSsh && st.panelSsh.host ? `In use: ${st.panelSsh.host}` : suggest ? `Suggested: ${suggest.name} has the panel installed. Click Save to use it.` : 'Not set yet: pick any saved server, a node included.'),
+          wgField('Panel folder', dir),
+          el('div', { class: 'form-actions', style: 'margin:0 0 18px' }, el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => crRun('Setting the panel server', 'PUT', '/api/credentials/panel', { ref: sel.value || null, dir: dir.value }) }, 'Save'))
+        )
+      );
+    }
+    if (list.length) parts.push(el('table', { class: 'nodes' }, el('thead', {}, el('tr', {}, head.map((h) => el('th', {}, h)))), el('tbody', {}, list.map((x) => crRow(x, role)))));
+    else if (role !== 'panel') parts.push(el('p', { class: 'muted' }, 'None yet.'));
+    if (role === 'node') {
+      const unlinked = (CRED.nodes || []).filter((n) => !n.login);
+      if (unlinked.length) parts.push(el('p', { class: 'small', style: 'color:#fcd34d;margin-top:10px' }, `Pterodactyl node(s) without a login yet: ${unlinked.map((n) => n.name).join(', ')}. ${list.length ? 'Pick them in the “Pterodactyl node” column, or add' : 'Add'} the machine below.`));
+    }
+    if (!CR.forms[`add:${role}`]) CR.forms[`add:${role}`] = crAddForm(role);
+    parts.push(CR.forms[`add:${role}`]);
+    return el('div', { class: 'card glass' }, parts);
   }
 
   function crPtero() {
@@ -2568,43 +2625,6 @@
       if (r && !r.ok && r.fields) markErrors(f, r.fields);
     });
     return f;
-  }
-
-  function crAssign() {
-    const st = CRED.pterodactyl || {};
-    const panelRef = st.panelSsh && st.panelSsh.ref;
-    const suggestPanel = !panelRef && CRED.servers.find((x) => x.detected && x.detected.panel);
-    const panelSel = credSelect('panelRef', panelRef || (suggestPanel ? suggestPanel.ref : ''));
-    const dir = wgInput('dir', { value: (st.panelSsh && st.panelSsh.dir) || '/var/www/pterodactyl', class: 'mono' });
-    const savePanel = el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => crRun('Setting the panel server', 'PUT', '/api/credentials/panel', { ref: panelSel.value || null, dir: dir.value }) }, 'Save');
-    const nodeRows = (CRED.nodes || []).map((n) => {
-      const cur = n.login && n.login.ref;
-      const guess = !cur && CRED.servers.find((x) => x.detected && x.detected.wings && n.address && (x.host === n.address || (x.detected.ips || []).includes(n.address)));
-      const sel = credSelect(`node:${n.id}`, cur || (guess ? guess.ref : ''));
-      return el(
-        'tr',
-        {},
-        el('td', {}, el('div', { style: 'font-weight:600' }, n.name), el('div', { class: 'muted small mono' }, n.fqdn || ''), n.login && n.login.legacy ? el('div', { class: 'small', style: 'color:#fcd34d' }, `Uses an older login for ${n.login.host}: pick it from the list to move it here.`) : null),
-        el('td', {}, sel, guess ? el('div', { class: 'muted small' }, 'Suggested: runs Wings on this node’s address') : null),
-        el('td', { class: 'actions' }, el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => crRun(`Linking a login to ${n.name}`, 'PUT', `/api/credentials/nodes/${n.id}`, { ref: sel.value || null, name: n.name }) }, 'Save'))
-      );
-    });
-    return el(
-      'div',
-      { class: 'card glass' },
-      el('div', { class: 'card-title' }, 'Which server is what'),
-      el('p', { class: 'muted small' }, 'Protection uses these logins: the panel server to set the addresses customers see (IP aliases), and each node’s login for its firewall lock.'),
-      el(
-        'div',
-        { class: 'row row-3', style: 'align-items:end' },
-        wgField('Pterodactyl panel runs on', panelSel, suggestPanel ? `Suggested: ${suggestPanel.name} has the panel installed.` : panelRef ? null : 'Not set: IP aliases can’t be switched.'),
-        wgField('Panel folder', dir),
-        el('div', { class: 'form-actions', style: 'margin:0 0 18px' }, savePanel)
-      ),
-      (CRED.nodes || []).length
-        ? el('table', { class: 'nodes compact' }, el('thead', {}, el('tr', {}, el('th', {}, 'Pterodactyl node'), el('th', {}, 'Login'), el('th', {}))), el('tbody', {}, nodeRows))
-        : el('p', { class: 'muted small' }, st.appKey ? 'No Pterodactyl nodes found.' : 'Connect Pterodactyl above to list its nodes.')
-    );
   }
 
   function crCloudflare() {
@@ -2633,14 +2653,13 @@
   function renderCredentials() {
     const root = $('#creds');
     if (!root || !CRED) return;
-    if (!CR.forms.add) CR.forms.add = crAddForm();
     if (!CR.forms.ptero) CR.forms.ptero = crPtero();
     if (!CR.forms.cf) CR.forms.cf = crCloudflare();
     root.replaceChildren(
-      crServers(),
-      CR.forms.add,
+      crSection('shield'),
+      crSection('node'),
+      crSection('panel'),
       CR.forms.ptero,
-      crAssign(),
       CR.forms.cf,
       el(
         'div',

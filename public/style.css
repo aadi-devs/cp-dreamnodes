@@ -593,3 +593,10 @@ input[type=date] { color-scheme: dark; }
 .sh-stepgroup td { padding-top: 14px !important; font: 600 12px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent-cyan); }
 .sh-more { margin-top: 8px; }
 .sh-more summary { cursor: pointer; color: var(--text-muted); font-size: 13px; }
+
+/* credentials */
+.cr-add { margin-top: 14px; border-top: 1px solid var(--border-subtle); padding-top: 12px; }
+.cr-add > summary { cursor: pointer; color: var(--accent-cyan); font-weight: 600; font-size: 13.5px; list-style: none; }
+.cr-add > summary::-webkit-details-marker { display: none; }
+.cr-add[open] > summary { margin-bottom: 12px; }
+#creds > .card { margin-bottom: 18px; }
