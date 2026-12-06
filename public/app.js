@@ -2529,6 +2529,7 @@
     for (const n of d.nodes) if (n.needsApply) out.push({ kind: 'node', n, text: `Node “${n.name}”: its saved protection isn’t fully applied.` });
     for (const s of d.servers) {
       if (s.needsSync) out.push({ kind: 'sync', s, text: `“${s.name}”: routes don’t match its settings (moved node or changed ports?).` });
+      if (s.status === 'bypassed') out.push({ kind: 'bypass', s, text: `“${s.name}” is not protected: ${s.why}` });
       if (s.status !== 'off' && s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok && s.profile.lastCheck.software !== 'other') out.push({ kind: 'config', s, text: `“${s.name}”: ${s.profile.lastCheck.problems[0] || 'config doesn’t match'}` });
     }
     return out;
@@ -2583,7 +2584,9 @@
                   el(
                     'td',
                     { class: 'actions' },
-                    a.kind === 'node'
+                    a.kind === 'bypass'
+                      ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; renderProtection(); } }, 'Show')
+                      : a.kind === 'node'
                       ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'nodes'; SH.open = `node:${a.n.id}`; renderProtection(); } }, 'Open')
                       : a.kind === 'sync'
                         ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun(`Syncing ${a.s.name}`, 'POST', `/api/shield/servers/${a.s.id}/sync`) }, 'Sync')
@@ -2959,7 +2962,7 @@
       (s) =>
         (!q || s.name.toLowerCase().includes(q) || s.ports.some((p) => String(p).includes(q)) || ((SH.data.owners || []).find((o) => o.id === s.user) || { username: '' }).username.toLowerCase().includes(q)) &&
         (!SH.nodeFilter || String(s.node) === SH.nodeFilter) &&
-        (!SH.statusFilter || (SH.statusFilter === 'attention' ? s.needsSync || (s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok) : s.status === SH.statusFilter))
+        (!SH.statusFilter || (SH.statusFilter === 'attention' ? s.needsSync || s.status === 'bypassed' || (s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok) : SH.statusFilter === 'off' ? s.status === 'off' || s.status === 'bypassed' : s.status === SH.statusFilter))
     );
   }
 
@@ -2968,7 +2971,7 @@
     const lv = s.live || {};
     const lc = s.profile && s.profile.lastCheck;
     const own = s.profile && s.profile.mode === 'own';
-    const reached = s.status !== 'off';
+    const reached = s.status !== 'off' && s.status !== 'bypassed';
     const ovJ = s.profile && s.profile.javaRealIp !== null && s.profile.javaRealIp !== undefined;
     const ovB = s.profile && s.profile.bedrockRealIp !== null && s.profile.bedrockRealIp !== undefined;
     const how = !reached ? null : s.managed ? (own ? 'on its own via ' : 'by its node via ') : 'by a hand-made route via ';
@@ -2980,8 +2983,12 @@
       el(
         'td',
         {},
-        el('span', { class: `pill ${s.status === 'protected' ? (s.needsSync ? 'failed' : 'success') : s.status === 'partial' ? 'running' : ''}` }, s.needsSync ? 'sync needed' : s.status === 'protected' ? 'protected' : s.status === 'partial' ? 'partly' : 'not protected'),
-        how ? el('div', { class: 'muted small', style: 'margin-top:6px' }, how, el('b', {}, (lv.gateways || []).join(', ') || (s.gateway ? s.gateway.name : '?'))) : null
+        el('span', { class: `pill ${s.status === 'bypassed' ? 'failed' : s.status === 'protected' ? (s.needsSync ? 'failed' : 'success') : s.status === 'partial' ? 'running' : ''}` }, s.status === 'bypassed' ? 'not protected' : s.needsSync ? 'sync needed' : s.status === 'protected' ? 'protected' : s.status === 'partial' ? 'partly' : 'not protected'),
+        s.status === 'bypassed'
+          ? el('div', { class: 'small sh-why' }, s.why, el('div', { class: 'muted' }, `A route on ${(lv.gateways || []).join(', ') || 'a gateway'} is ready for it.`))
+          : how
+            ? el('div', { class: 'muted small', style: 'margin-top:6px' }, how, el('b', {}, (lv.gateways || []).join(', ') || (s.gateway ? s.gateway.name : '?')))
+            : null
       ),
       el(
         'td',

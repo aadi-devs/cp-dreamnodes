@@ -98,6 +98,7 @@ const files = {
   // server 3: Paper backend behind that Velocity (modern forwarding on)
   srv3: { '/': ['config/', 'spigot.yml', 'server.properties'], '/config': ['paper-global.yml'], '/config/paper-global.yml': BACKEND_GLOBAL, '/spigot.yml': 'settings:\n  bungeecord: false\n', '/server.properties': 'motd=Lobby\nonline-mode=true\nserver-port=25601\n' },
   srv5: { '/': ['config/', 'server.properties'], '/config': ['paper-global.yml'], '/config/paper-global.yml': PAPER_GLOBAL, '/server.properties': 'online-mode=true\n' },
+  srv7: { '/': ['config/', 'server.properties'], '/config': ['paper-global.yml'], '/config/paper-global.yml': BACKEND_GLOBAL, '/server.properties': 'online-mode=false\n' },
   // server 6: a Discord bot
   srv6: { '/': ['index.js', 'package.json', 'node_modules/'] },
 };
@@ -110,6 +111,7 @@ const servers = [
   { id: 4, identifier: 'srv4', name: 'Odd port', node: 1, allocations: [{ id: 104, ip: '0.0.0.0', port: 45000 }] },
   { id: 5, identifier: 'srv5', name: 'Advika SMP', node: 2, allocations: [{ id: 201, ip: '103.1.1.1', port: 26000 }, { id: 202, ip: '103.1.1.1', port: 26001 }] },
   { id: 6, identifier: 'srv6', name: 'Ticket Bot', node: 1, allocations: [{ id: 105, ip: '0.0.0.0', port: 25569 }] },
+  { id: 7, identifier: 'srv7', name: 'yogesh bhai', node: 1, user: 3, allocations: [{ id: 106, ip: '0.0.0.0', port: 25609, alias: '2.27.157.201' }] },
 ];
 const APP = 'ptla_' + 'a'.repeat(43);
 const CLIENT = 'ptlc_' + 'c'.repeat(43);
@@ -118,7 +120,7 @@ const list = (items, per = 100, page = 1) => ({
   data: items.slice((page - 1) * per, page * per).map((a) => ({ attributes: a })),
   meta: { pagination: { total: items.length, count: items.length, per_page: per, current_page: page, total_pages: Math.max(1, Math.ceil(items.length / per)) } },
 });
-const srvAttr = (s) => ({ ...s, uuid: `uuid-${s.id}`, user: s.user || 1, suspended: false, allocation: s.allocations[0].id, relationships: { allocations: { data: s.allocations.map((a) => ({ attributes: { ...a, alias: null } })) } } });
+const srvAttr = (s) => ({ ...s, uuid: `uuid-${s.id}`, user: s.user || 1, suspended: false, allocation: s.allocations[0].id, relationships: { allocations: { data: s.allocations.map((a) => ({ attributes: { ...a, alias: a.alias || null } })) } } });
 
 const fake = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
@@ -136,7 +138,7 @@ const fake = http.createServer((req, res) => {
       if (auth !== `Bearer ${APP}`) return json(401, { errors: [{ code: 'AuthenticationException' }] });
       if (u.pathname === '/api/application/nodes') return json(200, list([{ id: 1, uuid: 'n1', name: 'Google Node', fqdn: 'mt1.dreamnodes.cloud' }, { id: 2, uuid: 'n2', name: 'Advika', fqdn: 'adv.dreamnodes.cloud' }], per, page));
       if (u.pathname === '/api/application/servers') return json(200, list(servers.map(srvAttr), per, page));
-      if (u.pathname === '/api/application/users') return json(200, list([{ id: 1, username: 'aditya', email: 'a@dreamnodes.cloud', root_admin: true }, { id: 2, username: 'yogesh', email: 'y@example.com', first_name: 'Yogesh', last_name: 'Bhai' }], per, page));
+      if (u.pathname === '/api/application/users') return json(200, list([{ id: 1, username: 'aditya', email: 'a@dreamnodes.cloud', root_admin: true }, { id: 2, username: 'yogesh', email: 'y@example.com', first_name: 'Yogesh', last_name: 'Bhai' }, { id: 3, username: 'ankur', email: 'ankur@example.com' }], per, page));
       return json(404, { errors: [{ code: 'NotFound' }] });
     }
     if (u.pathname.startsWith('/api/client')) {
@@ -242,10 +244,10 @@ const fake = http.createServer((req, res) => {
   }
   ok('wrong Application key → clear error, nothing saved', threw && /rejected \(401\)/.test(threw.message) && !(await store.kvGet('sh_meta', 'settings')));
   const conn = await shield.saveConnection(store, { pteroUrl: url, appKey: APP, clientKey: CLIENT }, log);
-  ok('connection saved; keys shown only as last 4 chars', conn.appKey === '…aaaa' && conn.clientKey === '…cccc' && logs.some((l) => /2 node\(s\), 6 server\(s\)/.test(l)));
+  ok('connection saved; keys shown only as last 4 chars', conn.appKey === '…aaaa' && conn.clientKey === '…cccc' && logs.some((l) => /2 node\(s\), 7 server\(s\)/.test(l)));
 
   let ov = await shield.overview(store);
-  ok('overview lists nodes, servers, gateways and owners', ov.nodes.length === 2 && ov.servers.length === 6 && ov.gateways.length === 2 && ov.owners.length === 2 && ov.owners.find((o) => o.id === 2).username === 'yogesh');
+  ok('overview lists nodes, servers, gateways and owners', ov.nodes.length === 2 && ov.servers.length === 7 && ov.gateways.length === 2 && ov.owners.length === 3 && ov.owners.find((o) => o.id === 2).username === 'yogesh');
   ok('nothing on the gateways yet → every server off', ov.servers.every((s) => s.status === 'off'));
   ok('node address from public allocation IPs', ov.nodes.find((x) => x.id === 2).address === '103.1.1.1');
 
@@ -262,6 +264,17 @@ const fake = http.createServer((req, res) => {
   ok('a Discord bot is not checked as Minecraft', pre.software === 'other' && pre.ok);
   pre = await shield.checkServer(store, 5);
   ok('server no gateway reaches: no PROXY header expected', pre.protected === false && pre.java.expected === false);
+  // the "yogesh bhai" case: Paper behind a Velocity hosted elsewhere, proxy-protocol false
+  pre = await shield.checkServer(store, 7);
+  ok('Velocity backend whose owner has no Velocity here → behind a Velocity elsewhere', pre.role === 'backend-remote');
+  ok('…and with the gateway sending PROXY, its false setting means it is NOT protected', !pre.ok && /NOT protected/.test(pre.problems.join(' ')));
+  ok('…and it is not a one-click fix (it would cut the customer’s Velocity off)', pre.fixable === false && (await shield.fixServer(store, 7, {}, log)).changed.length === 0 && /proxy-protocol: false/.test(files.srv7['/config/paper-global.yml']));
+  ov = await shield.overview(store);
+  const y = ov.servers.find((x) => x.id === 7);
+  ok('overview: route covers it but it is marked bypassed, with the reason', y.status === 'bypassed' && /some other way/.test(y.why));
+  ok('overview: its shown address (the shield IP) counts as a gateway', y.join[0].gateway === true);
+  pre = await shield.checkServer(store, 3);
+  ok('Velocity backend whose owner HAS a Velocity here → backend on DreamNodes', pre.role === 'backend-local' && pre.ok);
   // a hand-made single-port override with real IP off wins over the range, like in DreamGate
   gwRoutes.gwA.push({ name: 'Lobby', port: 25601, backend: '34.131.69.55', proxyProtocol: false });
   await store.kvDelete('sh_cache', 'live'); // what a route change on the DreamGate page does
@@ -357,7 +370,9 @@ const fake = http.createServer((req, res) => {
   await shield.unprotectNode(store, 1, log);
   ok('unprotect node: its range and server routes are gone, the own-protected server stays', !routeOn('gwB', '25500-40000') && !routeOn('gwB', 45000) && routeOn('gwB', 26000));
   ov = await shield.overview(store);
-  ok('after unprotect: node 1 servers off, Advika server still protected', [1, 2, 3, 4, 6].every((id) => ov.servers.find((s) => s.id === id).status === 'off') && ov.servers.find((s) => s.id === 5).status === 'protected');
+  ok('after unprotect: node 1 servers off', [1, 2, 3, 4, 6].every((id) => ov.servers.find((s) => s.id === id).status === 'off'));
+  const adv = ov.servers.find((s) => s.id === 5);
+  ok('server shown to customers with the node’s own IP is bypassed, not protected', adv.status === 'bypassed' && /103\.1\.1\.1/.test(adv.why));
   ok('activity log records each action', ov.log.length >= 8);
 
   fake.close();

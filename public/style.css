@@ -562,3 +562,5 @@ input[type=date] { color-scheme: dark; }
 .sh-plan td { vertical-align: top; }
 .sh-plan td > div { line-height: 1.6; }
 .field .fin-check { display: flex; margin-top: 8px; }
+.sh-why { margin-top: 6px; color: #fca5a5; max-width: 300px; line-height: 1.45; }
+.sh-why .muted { color: var(--text-dim); margin-top: 2px; }
