@@ -193,8 +193,11 @@ class Gateway {
 
   _onClient(client) {
     const ip = this._ipOf(client);
+    // Read the socket's addresses once, now: after the player hangs up they read as
+    // undefined, and dialing a backend with an undefined port throws and kills the process.
     const listenPort = client.localPort;
     const listenIp = (client.localAddress || '').replace(/^::ffff:/, '');
+    const conn = { listenPort, listenIp, localAddress: client.localAddress, remotePort: client.remotePort };
     const perIp = (this.perIp.get(ip) || 0) + 1;
     if (this.active >= this.opts.maxConnections || perIp > this.opts.maxConnPerIp) {
       client.destroy();
@@ -217,7 +220,11 @@ class Gateway {
       this.active -= 1;
       this.stats.active = this.active;
     };
-    client.once('close', cleanupClient);
+    client.once('close', () => {
+      cleanupClient();
+      clearTimeout(hsTimer);
+      clearTimeout(rawTimer);
+    });
 
     // An "any" route on this port lets non-Minecraft traffic through as plain TCP.
     const hostless = this.routes.lookup('', listenPort, listenIp, { hostless: true });
@@ -256,8 +263,9 @@ class Gateway {
     const goRaw = () => {
       if (done) return;
       done = true;
+      if (client.destroyed) return; // the player already left: nothing to forward
       stopReading();
-      this._connectBackend(client, rawRoute, buf, ip, '', null, { raw: true });
+      this._connectBackend(client, rawRoute, buf, ip, '', null, { raw: true, conn });
     };
     // Server-speaks-first protocols (Votifier) send nothing until greeted: forward after a pause.
     const rawTimer = rawRoute ? setTimeout(goRaw, this.opts.rawWaitMs) : null;
@@ -291,7 +299,7 @@ class Gateway {
           hs.protocol
         );
       }
-      this._connectBackend(client, route, buf, ip, hostname, hs);
+      this._connectBackend(client, route, buf, ip, hostname, hs, { conn });
     };
     client.on('data', onData);
     client.on('error', () => {}); // handled by close
@@ -299,18 +307,20 @@ class Gateway {
 
   _connectBackend(client, route, pending, ip, hostname, hs, opts = {}) {
     const raw = Boolean(opts.raw);
+    const conn = opts.conn || { listenPort: client.localPort, listenIp: (client.localAddress || '').replace(/^::ffff:/, ''), localAddress: client.localAddress, remotePort: client.remotePort };
     let settled = false;
+    if (client.destroyed || !conn.listenPort) return void client.destroy(); // player gone before we could dial
     // backend without a port = the same port the player joined on
-    const bPort = route.backend.port || client.localPort;
+    const bPort = route.backend.port || conn.listenPort;
     const bHost = route.backend.host;
     const target = `${bHost}:${bPort}`;
     const kickable = !raw && hs && (hs.nextState || 2) === 2;
 
     // never dial ourselves on the port we're answering (would loop forever)
-    const local = (client.localAddress || '').replace(/^::ffff:/, '');
+    const local = conn.listenIp;
     const wildcard = this.listenHost === '0.0.0.0' || this.listenHost === '::';
     const loopback = /^127\./.test(bHost) || bHost === '::1';
-    if (bPort === client.localPort && (bHost === local || bHost === '0.0.0.0' || (wildcard && loopback))) {
+    if (bPort === conn.listenPort && (bHost === local || bHost === '0.0.0.0' || (wildcard && loopback))) {
       this.stats.rejected += 1;
       this.log('reject', `${ip}: route ${route.name} points back at this gateway (${target}) — refusing to loop`);
       if (kickable) client.end(buildKickPacket(`${route.name} is misconfigured.`));
@@ -318,7 +328,16 @@ class Gateway {
       return;
     }
 
-    const backend = net.connect({ host: bHost, port: bPort });
+    let backend;
+    try {
+      backend = net.connect({ host: bHost, port: bPort });
+    } catch (e) {
+      // a bad backend must cost one connection, never the whole gateway
+      this.stats.rejected += 1;
+      this.log('reject', `${ip}: cannot dial ${target} (${e.code || e.message})`);
+      client.destroy();
+      return;
+    }
     backend.setNoDelay(true);
     backend.setKeepAlive(true, 15000);
     backend.setTimeout(this.opts.connectTimeoutMs);
@@ -342,8 +361,8 @@ class Gateway {
         // port doesn't expect one, while the Minecraft port (proxy-protocol: true) does.
         if (route.proxyProtocol && !raw) {
           const header = buildV2Header(
-            { address: ip, port: client.remotePort || 0 },
-            { address: client.localAddress || bHost, port: client.localPort || bPort }
+            { address: ip, port: conn.remotePort || 0 },
+            { address: conn.localAddress || bHost, port: conn.listenPort || bPort }
           );
           backend.write(header);
         }
@@ -355,7 +374,7 @@ class Gateway {
       backend.pipe(client);
       this.stats.routed += 1;
       if (raw) this.stats.rawRouted = (this.stats.rawRouted || 0) + 1;
-      this.log('route', `${ip} via :${client.localPort} -> ${route.name} (${target})${raw ? ' tcp' : ''}${route.proxyProtocol && !raw ? ' +proxy' : ''}`);
+      this.log('route', `${ip} via :${conn.listenPort} -> ${route.name} (${target})${raw ? ' tcp' : ''}${route.proxyProtocol && !raw ? ' +proxy' : ''}`);
     });
 
     const killBoth = () => {

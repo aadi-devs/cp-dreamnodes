@@ -667,6 +667,34 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
     be.close();
   }
 
+  // 15. The 1.4.1 crash: on an any-TCP port with a same-port backend, a client that
+  // connects and hangs up before the raw wait ends made the gateway dial port undefined.
+  {
+    const logs = [];
+    const R3 = new RouteTable(routesFile);
+    const gw3 = new Gateway(R3, { log: (k, m) => logs.push(`[${k}] ${m}`), rawWaitMs: 200 });
+    await new Promise((r) => gw3.listen(0, '127.0.0.1', r));
+    const g3 = gw3.server.address().port;
+    fs.writeFileSync(routesFile, JSON.stringify({ routes: [{ name: 'Scan', port: g3, backend: '127.0.0.1', mode: 'any' }] }));
+    R3.load();
+    let crashed = null;
+    const onCrash = (e) => (crashed = e);
+    process.on('uncaughtException', onCrash);
+    for (let i = 0; i < 20; i++) {
+      const c = net.connect(g3, '127.0.0.1', () => c.destroy()); // scanner: open, close, say nothing
+      c.on('error', () => {});
+    }
+    for (let i = 0; i < 5; i++) {
+      const c = net.connect(g3, '127.0.0.1', () => c.resetAndDestroy());
+      c.on('error', () => {});
+    }
+    await wait(600);
+    process.removeListener('uncaughtException', onCrash);
+    check('scanner hang-ups on an any-TCP port never crash the gateway', crashed === null);
+    check('…and are not dialed onward', !logs.some((l) => /cannot dial|undefined/.test(l)) && gw3.stats.active === 0);
+    gw3.close();
+  }
+
   console.log(`\nAll ${passed} checks passed.`);
   gateway.close();
   admin.close();

@@ -1,8 +1,8 @@
 {
   "name": "dreamgate",
-  "version": "1.4.1",
+  "version": "1.4.2",
   "private": true,
-  "description": "Minecraft Java gateway — route players by domain, port or IP from one protected front to many backends",
+  "description": "Minecraft Java gateway \u2014 route players by domain, port or IP from one protected front to many backends",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
@@ -10,5 +10,7 @@
     "test": "node test/run.js",
     "gen-token": "node index.js gen-token"
   },
-  "engines": { "node": ">=18" }
+  "engines": {
+    "node": ">=18"
+  }
 }

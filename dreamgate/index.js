@@ -68,9 +68,17 @@ gateway.server.on('error', (e) => {
 });
 
 // If something unexpected does crash the process, say so clearly in the log first.
+// A restart drops every player, so one stray error must not cause one. Log it and keep
+// going; only restart if errors pile up (something is truly broken).
+let crashTimes = [];
 process.on('uncaughtException', (e) => {
-  log('error', `CRASH (DreamGate will restart): ${e && e.stack ? e.stack : e}`);
-  process.exit(1);
+  const now = Date.now();
+  crashTimes = crashTimes.filter((t) => now - t < 60000).concat(now);
+  if (crashTimes.length > 20) {
+    log('error', `CRASH x${crashTimes.length} in a minute, restarting: ${e && e.stack ? e.stack : e}`);
+    process.exit(1);
+  }
+  log('error', `CRASH (caught, players kept): ${e && e.stack ? e.stack : e}`);
 });
 
 // Admin API (optional — only if a token is set)
