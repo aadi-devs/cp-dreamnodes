@@ -2167,19 +2167,19 @@
       el(
         'div',
         { class: 'row row-3' },
-        wgField('Your name', wgInput('nameA', { value: s.names.a })),
-        wgField('Partner’s name', wgInput('nameB', { value: s.names.b })),
-        wgField(`Your share of profit (%)`, wgInput('splitA', { type: 'number', min: 0, max: 100, step: '0.5', value: s.splitA }), `Partner gets the rest (${s.splitB}% now).`)
+        wgField('First name (main login)', wgInput('nameA', { value: s.names.a })),
+        wgField('Second name', wgInput('nameB', { value: s.names.b })),
+        wgField(`${s.names.a}’s share of profit (%)`, wgInput('splitA', { type: 'number', min: 0, max: 100, step: '0.5', value: s.splitA }), `${s.names.b} gets the rest (${s.splitB}% now).`)
       ),
       el(
         'div',
         { class: 'row row-2' },
         wgField(
-          s.partnerLogin ? 'New partner password' : 'Partner password',
+          s.partnerLogin ? `New password for ${s.names.b}` : `${s.names.b}’s password`,
           pw,
           s.partnerLogin
-            ? 'Partner login is ON. Enter a new one to change it (signs them out), or remove it below.'
-            : 'Your partner signs in on this same page with this password and sees ONLY Finance.'
+            ? `${s.names.b}’s login is ON. Enter a new one to change it (signs them out), or remove it below.`
+            : `${s.names.b} signs in on this same page with this password and sees ONLY Finance.`
         ),
         el('div')
       ),
@@ -2191,9 +2191,9 @@
           ? el('button', { class: 'btn btn-danger', type: 'button', onclick: async () => {
               if (!confirm(`Remove ${s.names.b}’s login? They’re signed out right away.`)) return;
               await api('PUT', '/api/finance/settings', { removePartnerLogin: true });
-              toast('Partner login removed');
+              toast(`${s.names.b}’s login removed`);
               await loadFinance();
-            } }, 'Remove partner login')
+            } }, `Remove ${s.names.b}’s login`)
           : null,
         el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { FIN.showSettings = false; renderFinance(); } }, 'Close')
       )
@@ -2204,7 +2204,7 @@
       if (!v.partnerPassword) delete v.partnerPassword;
       try {
         await api('PUT', '/api/finance/settings', v);
-        toast(v.partnerPassword ? 'Saved — partner password set' : 'Settings saved');
+        toast(v.partnerPassword ? `Saved — ${FIN.data.settings.names.b}’s password set` : 'Settings saved');
         FIN.showSettings = false;
         await loadFinance();
       } catch (err) {
@@ -2301,7 +2301,7 @@
       'div',
       { class: 'fin-filters' },
       el('select', { onchange: (e) => { F.type = e.target.value; renderFinance(); } }, el('option', { value: '' }, 'All types'), ...['expense', 'income', 'transfer'].map((t) => el('option', { value: t, selected: F.type === t }, TYPE_LABEL[t]))),
-      el('select', { onchange: (e) => { F.person = e.target.value; renderFinance(); } }, el('option', { value: '' }, 'Both partners'), el('option', { value: 'a', selected: F.person === 'a' }, names.a), el('option', { value: 'b', selected: F.person === 'b' }, names.b)),
+      el('select', { onchange: (e) => { F.person = e.target.value; renderFinance(); } }, el('option', { value: '' }, `${names.a} + ${names.b}`), el('option', { value: 'a', selected: F.person === 'a' }, names.a), el('option', { value: 'b', selected: F.person === 'b' }, names.b)),
       el('input', { type: 'search', placeholder: 'Search notes…', value: F.q, oninput: (e) => { F.q = e.target.value; renderFinance(); const i = $('.fin-filters input[type=search]'); i.focus(); i.setSelectionRange(i.value.length, i.value.length); } }),
       el('label', { class: 'fin-check' }, el('input', { type: 'checkbox', checked: F.deleted, onchange: (e) => { F.deleted = e.target.checked; renderFinance(); } }), 'Show deleted')
     );
@@ -2426,7 +2426,7 @@
         el(
           'div',
           { class: 'fin-foot' },
-          el('span', { class: 'muted small' }, `${names.a} ${d.settings.splitA}% · ${names.b} ${d.settings.splitB}% · partner login ${d.settings.partnerLogin ? 'on' : 'off'}`),
+          el('span', { class: 'muted small' }, `${names.a} ${d.settings.splitA}% · ${names.b} ${d.settings.splitB}% · ${names.b}’s login ${d.settings.partnerLogin ? 'on' : 'off'}`),
           el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { FIN.showSettings = true; renderFinance(); window.scrollTo({ top: 0, behavior: 'smooth' }); } }, 'Finance settings')
         )
       );
