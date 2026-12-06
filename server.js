@@ -446,6 +446,7 @@ app.post(
     return res;
   })
 );
+app.put('/api/credentials/servers/roles', wgAction((req, log) => vault.setRoles(store, String((req.body || {}).ref || ''), (req.body || {}).roles, log)));
 app.put('/api/credentials/servers/role', wgAction((req, log) => vault.setRole(store, String((req.body || {}).ref || ''), String((req.body || {}).role || ''), (req.body || {}).on !== false, log)));
 app.post('/api/credentials/servers/test', wgAction((req, log) => vault.testServer(store, String((req.body || {}).ref || ''), log)));
 app.put('/api/credentials/servers/rename', wgAction((req) => vault.renameServer(store, String((req.body || {}).ref || ''), req.body || {})));

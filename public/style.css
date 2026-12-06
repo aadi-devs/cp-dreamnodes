@@ -600,3 +600,4 @@ input[type=date] { color-scheme: dark; }
 .cr-add > summary::-webkit-details-marker { display: none; }
 .cr-add[open] > summary { margin-bottom: 12px; }
 #creds > .card { margin-bottom: 18px; }
+.cr-move { width: auto; padding: 5px 8px; font-size: 12.5px; margin-right: 6px; vertical-align: middle; }

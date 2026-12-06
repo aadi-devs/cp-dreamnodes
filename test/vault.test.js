@@ -69,7 +69,17 @@ const key = (t) => box.encrypt(`-----BEGIN KEY ${t}-----`);
   // ---- categories: Magic Transit VPS / Nodes / Panel ----
   list = await vault.listServers(store);
   ok('older logins land in the right category', at('2.27.157.201').roles.includes('shield') && at('87.76.191.230').roles.includes('node'));
-  ok('a server added here without categories gets them from what runs there', at('34.131.69.55').roles.includes('panel') && at('34.131.69.55').roles.includes('node'));
+  ok('older server: sections come from what uses it, not from installed software', at('34.131.69.55').roles.includes('panel') && at('34.131.69.55').roles.includes('node'));
+  // the Magic Transit VPS runs Wings too (it used to be a node): it must NOT show up under Nodes
+  await store.kvPut('cred_servers', 'srvMT', { id: 'srvMT', name: 'mt1.dreamnodes.cloud', host: '2.27.157.201', port: 22, sshKey: key('mt'), detected: { wings: true, dreamgate: true, wireguard: true } });
+  list = await vault.listServers(store);
+  ok('a DreamGate / hub machine is only a Magic Transit VPS, even with Wings installed', at('2.27.157.201').roles.join() === 'shield');
+  await vault.setRoles(store, 'm:srvMT', ['shield', 'node'], () => {});
+  list = await vault.listServers(store);
+  ok('you can still put it under Nodes yourself', at('2.27.157.201').roles.sort().join() === 'node,shield');
+  await vault.setRoles(store, 'm:srvMT', ['shield'], () => {});
+  await store.kvDelete('cred_servers', 'srvMT');
+  list = await vault.listServers(store);
   // taking a category off a server saved before categories existed keeps the others
   await vault.setRole(store, 'm:srvA', 'panel', false, () => {});
   const kept = (await store.kvGet('cred_servers', 'srvA')).roles;

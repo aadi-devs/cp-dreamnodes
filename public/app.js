@@ -2521,6 +2521,31 @@
     return el('details', { class: 'cr-add' }, el('summary', {}, `+ ${info.add}`), form);
   }
 
+  const MOVES = [
+    ['shield', 'Magic Transit VPS'],
+    ['node', 'Node'],
+    ['panel', 'Panel'],
+    ['node,panel', 'Node + Panel'],
+  ];
+  function crMove(x) {
+    const cur = [...(x.roles || [])].sort().join(',');
+    return el(
+      'select',
+      {
+        class: 'cr-move',
+        title: 'Move to another section',
+        'aria-label': `Section for ${x.name}`,
+        onchange: (e) => {
+          const v = e.target.value;
+          if (!v || v === cur) return;
+          crRun(`Moving ${x.name}`, 'PUT', '/api/credentials/servers/roles', { ref: x.ref, roles: v.split(',') });
+        },
+      },
+      el('option', { value: '' }, cur ? 'Move to…' : 'Put under…'),
+      MOVES.filter(([v]) => v !== cur).map(([v, l]) => el('option', { value: v }, l))
+    );
+  }
+
   function crRow(x, role) {
     const found = (d) => (d ? [d.panel && 'Pterodactyl panel', d.wings && 'Wings', d.dreamgate && 'DreamGate', d.wireguard && 'WireGuard'].filter(Boolean).map((t) => el('span', { class: 'chip' }, t)) : []);
     const extra = [];
@@ -2551,8 +2576,9 @@
       el(
         'td',
         { class: 'actions' },
+        crMove(x),
         el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => crRun(`Testing ${x.name}`, 'POST', '/api/credentials/servers/test', { ref: x.ref }) }, 'Test'),
-        x.source === 'credentials'
+        x.source === 'credentials' && role
           ? el(
               'button',
               {
@@ -2578,7 +2604,7 @@
       const st = CRED.pterodactyl || {};
       const pref = st.panelSsh && st.panelSsh.ref;
       const cur = pref ? CRED.servers.find((x) => x.ref === pref || (x.refs || []).includes(pref)) : null;
-      const suggest = !cur && !(st.panelSsh && st.panelSsh.host) ? list.find((x) => x.detected && x.detected.panel) || (list.length === 1 ? list[0] : null) : null;
+      const suggest = !cur && !(st.panelSsh && st.panelSsh.host) ? list[0] || CRED.servers.find((x) => x.detected && x.detected.panel) || null : null;
       const sel = credSelect('panelRef', cur ? cur.ref : suggest ? suggest.ref : '', {}, 'panel');
       const dir = wgInput('dir', { value: (st.panelSsh && st.panelSsh.dir) || '/var/www/pterodactyl', class: 'mono' });
       parts.push(
@@ -2655,7 +2681,17 @@
     if (!root || !CRED) return;
     if (!CR.forms.ptero) CR.forms.ptero = crPtero();
     if (!CR.forms.cf) CR.forms.cf = crCloudflare();
+    const unsorted = CRED.servers.filter((x) => !(x.roles || []).length);
     root.replaceChildren(
+      unsorted.length
+        ? el(
+            'div',
+            { class: 'card glass' },
+            el('div', { class: 'card-title' }, `Not sorted yet · ${unsorted.length}`),
+            el('p', { class: 'muted small' }, 'Logins the panel already had, where it’s not clear what the machine is. Put each one under the right section.'),
+            el('table', { class: 'nodes' }, el('thead', {}, el('tr', {}, ['Server', 'Runs', 'Used by', ''].map((h) => el('th', {}, h)))), el('tbody', {}, unsorted.map((x) => crRow(x, null))))
+          )
+        : null,
       crSection('shield'),
       crSection('node'),
       crSection('panel'),
