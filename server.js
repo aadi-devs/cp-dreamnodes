@@ -429,6 +429,8 @@ app.get('/api/shield/owners/:id/network', wgAction((req, log) => shield.inspectN
 app.post('/api/shield/owners/:id/network', wgAction((req, log) => shield.networkSetup(store, req.params.id, req.body || {}, log)));
 app.put('/api/shield/servers/:id', wgAction((req, log) => shield.saveServer(store, req.params.id, req.body || {}, log)));
 app.post('/api/shield/servers/:id/sync', wgAction((req, log) => shield.syncServer(store, req.params.id, log)));
+app.post('/api/shield/servers/:id/details', wgAction((req, log) => shield.serverDetails(store, req.params.id, req.body || {}, log)));
+app.post('/api/shield/servers/:id/apply', wgAction((req, log) => shield.applySetup(store, req.params.id, req.body || {}, log)));
 app.get('/api/shield/servers/:id/check', wgAction((req, log) => shield.checkServer(store, req.params.id, log)));
 app.post('/api/shield/servers/:id/fix', wgAction((req, log) => shield.fixServer(store, req.params.id, req.body || {}, log)));
 

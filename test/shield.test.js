@@ -366,6 +366,40 @@ const fake = http.createServer((req, res) => {
   const again = await shield.networkSetup(store, 2, { proxyId: 2, backendIds: [3] }, log);
   ok('network: running it again changes nothing', !again.proxy.changes.length && !again.backends[0].changes.length);
 
+  // ---- Details: the chosen setup's guide as a checklist ----
+  let det = await shield.serverDetails(store, 7, {});
+  const st = (id) => det.steps.find((x) => x.id === id);
+  ok('details: Paper with forwarding, owner has no Velocity → suggested “Velocity elsewhere, Paper here”', det.setup === 'network-remote' && det.suggested === 'network-remote');
+  ok('details: route step ok, proxy-protocol step to do (false, route sends real IP)', st('7:route').status === 'ok' && st('7:pp').status === 'todo' && st('7:pp').now === 'false' && st('7:pp').need === 'true');
+  ok('details: without the customer’s secret the secret step is manual', st('7:secret').status === 'manual');
+  ok('details: switching proxy-protocol is “careful” and left out of Fix all', st('7:pp').careful && det.counts.fixable === 0);
+  ok('details: exact line for the customer’s velocity.toml, pointing at the shield', st('7:customer').copy === 'yogesh-bhai = "2.27.157.201:25609"');
+  det = await shield.serverDetails(store, 7, { secret: 'CustSecret1' });
+  ok('details: with the secret pasted, the secret step can be fixed', st('7:secret').status === 'todo' && st('7:secret').edit);
+  await shield.applySetup(store, 7, { setup: 'network-remote', secret: 'CustSecret1', stepIds: ['7:secret'] }, log);
+  ok('apply one step: only the secret changed, proxy-protocol left alone', /secret: 'CustSecret1'/.test(files.srv7['/config/paper-global.yml']) && /proxy-protocol: false/.test(files.srv7['/config/paper-global.yml']));
+  det = await shield.serverDetails(store, 7, {});
+  ok('the choice and secret are remembered', det.savedSetup === 'network-remote' && det.hasSecret && st('7:secret').status === 'ok');
+  // the user overrides the suggestion: it is really a plain server
+  det = await shield.serverDetails(store, 7, { setup: 'direct' });
+  ok('choosing “Plain Paper” instead shows the plain-Paper steps', det.setup === 'direct' && st('7:novel') && st('7:novel').status === 'todo');
+
+  // network-local seen from the backend
+  det = await shield.serverDetails(store, 3, { setup: 'network-local', proxyId: 2 });
+  ok('details (backend): proxy and its steps are included', det.proxy.id === 2 && det.steps.some((x) => x.id === '2:haproxy') && det.steps.some((x) => x.id === '3:secret'));
+  ok('details (backend): forwarding already set up by the network step → ok', st('3:secret').status === 'ok' && st('3:velon').status === 'ok' && st('3:props').status === 'ok' && st('3:pp').status === 'ok');
+  ok('details (backend): listed in the proxy’s [servers]', st('3:listed').status === 'ok');
+  // the proxy loses its [servers] entry → the panel can add it back
+  files.srv2['/velocity.toml'] = files.srv2['/velocity.toml'].replace(/^lobby = .*\n/m, '');
+  det = await shield.serverDetails(store, 2, { setup: 'network-local', backendIds: [3] });
+  ok('details (proxy): missing [servers] entry offered with the node address', st('3:listed').status === 'todo' && st('3:listed').copy === 'lobby-backend = "34.131.69.55:25601"');
+  await shield.applySetup(store, 2, { setup: 'network-local', backendIds: [3], stepIds: ['3:listed'] }, log);
+  ok('apply: entry added under [servers], rest of velocity.toml intact', /\[servers\]\nlobby-backend = "34\.131\.69\.55:25601"/.test(files.srv2['/velocity.toml']) && /\[advanced\]/.test(files.srv2['/velocity.toml']));
+  det = await shield.serverDetails(store, 6, {});
+  ok('details: bot → “Not Minecraft”, nothing to do', det.setup === 'other' && det.counts.todo === 0);
+  det = await shield.serverDetails(store, 1, {});
+  ok('details: plain Paper server that was fixed earlier is all ok', det.setup === 'direct' && st('1:pp').status === 'ok');
+
   // unprotect node 1
   await shield.unprotectNode(store, 1, log);
   ok('unprotect node: its range and server routes are gone, the own-protected server stays', !routeOn('gwB', '25500-40000') && !routeOn('gwB', 45000) && routeOn('gwB', 26000));

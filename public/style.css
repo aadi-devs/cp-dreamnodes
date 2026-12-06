@@ -564,3 +564,32 @@ input[type=date] { color-scheme: dark; }
 .field .fin-check { display: flex; margin-top: 8px; }
 .sh-why { margin-top: 6px; color: #fca5a5; max-width: 300px; line-height: 1.45; }
 .sh-why .muted { color: var(--text-dim); margin-top: 2px; }
+
+/* server details */
+.sh-details h3 { display: flex; align-items: center; gap: 10px; }
+.sh-facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 10px 18px; margin-top: 6px; padding: 12px 14px; border: 1px solid var(--border-subtle); border-radius: var(--radius-sm); background: rgba(255,255,255,.02); }
+.sh-facts div { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.sh-facts span { font: 500 11px var(--font-mono); letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim); }
+.sh-facts b { font-weight: 600; font-size: 13.5px; overflow-wrap: anywhere; }
+.sh-setups { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.sh-setup { text-align: left; display: flex; flex-direction: column; gap: 6px; padding: 12px 14px; border-radius: var(--radius-sm); border: 1px solid var(--border-strong); background: rgba(255,255,255,.02); color: var(--text-main); cursor: pointer; font: inherit; }
+.sh-setup:hover { border-color: var(--border-glow); }
+.sh-setup.on { border-color: rgba(0,240,255,.55); background: rgba(0,240,255,.06); box-shadow: inset 0 0 0 1px rgba(0,240,255,.25); }
+.sh-setup b { font-size: 13.5px; display: flex; flex-wrap: wrap; align-items: center; }
+.sh-setup small { color: var(--text-muted); font-size: 12.5px; line-height: 1.45; }
+.sh-setup .chip { font-size: 10.5px; padding: 2px 7px; }
+.sh-steps { margin-top: 6px; }
+.sh-steps td { vertical-align: top; }
+.sh-ico { width: 30px; }
+.sh-ico span { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; font: 700 12px var(--font-mono); }
+.sh-step.ok .sh-ico span { background: rgba(16,185,129,.15); color: var(--accent-green); }
+.sh-step.todo .sh-ico span { background: rgba(239,68,68,.15); color: #fca5a5; }
+.sh-step.manual .sh-ico span { background: rgba(245,158,11,.15); color: var(--accent-gold); }
+.sh-step.info .sh-ico span { background: rgba(59,130,246,.15); color: #93c5fd; }
+.sh-step-title { font-weight: 600; font-size: 13.5px; }
+.sh-step.ok .sh-step-title { color: var(--text-muted); }
+.sh-steps td.mono { white-space: nowrap; }
+.sh-copy { display: inline-flex; align-items: center; gap: 8px; margin-top: 6px; padding: 5px 10px; border-radius: 8px; background: rgba(0,0,0,.35); border: 1px solid var(--border-subtle); font-size: 12.5px; }
+.sh-stepgroup td { padding-top: 14px !important; font: 600 12px var(--font-mono); letter-spacing: .06em; text-transform: uppercase; color: var(--accent-cyan); }
+.sh-more { margin-top: 8px; }
+.sh-more summary { cursor: pointer; color: var(--text-muted); font-size: 13px; }

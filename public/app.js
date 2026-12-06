@@ -2439,7 +2439,7 @@
   // ---------------------------------------------------------------------------
   // Protection: one-click DDoS protection for Pterodactyl nodes and servers
   // ---------------------------------------------------------------------------
-  const SH = { data: null, tab: null, open: null, forms: {}, checks: {}, q: '', nodeFilter: '', statusFilter: '', bulk: null, error: null, byOwner: true, nets: {} };
+  const SH = { data: null, tab: null, open: null, forms: {}, checks: {}, q: '', nodeFilter: '', statusFilter: '', bulk: null, error: null, byOwner: true, nets: {}, det: {} };
 
   function shToggle(name, checked, title, hint, attrs = {}) {
     return el(
@@ -2585,14 +2585,14 @@
                     'td',
                     { class: 'actions' },
                     a.kind === 'bypass'
-                      ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; renderProtection(); } }, 'Show')
+                      ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; openDetails(a.s); } }, 'Details')
                       : a.kind === 'node'
                       ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'nodes'; SH.open = `node:${a.n.id}`; renderProtection(); } }, 'Open')
                       : a.kind === 'sync'
                         ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun(`Syncing ${a.s.name}`, 'POST', `/api/shield/servers/${a.s.id}/sync`) }, 'Sync')
                         : a.s.profile.lastCheck.fixable === false
-                          ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.open = `srv:${a.s.id}`; renderProtection(); } }, 'Settings')
-                          : el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shFix(a.s) }, 'Fix config')
+                          ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; openDetails(a.s); } }, 'Details')
+                          : el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; openDetails(a.s); } }, 'Details')
                   )
                 )
               )
@@ -2937,19 +2937,21 @@
     const list = shFilteredServers().filter((s) => s.status !== 'off' && !s.suspended);
     if (!list.length) return toast('No protected servers in this list');
     if (kind === 'fix') {
-      const bad = list.filter((s) => s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok && s.profile.lastCheck.fixable !== false);
-      if (!bad.length) return toast('Nothing to fix: run “Check all” first');
-      if (!confirm(`Fix ${bad.length} server(s) whose config doesn't match DreamGate?\n\nEach changed file is backed up as .dn-backup, and running servers restart.`)) return;
+      const bad = list.filter((s) => s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok && s.profile.lastCheck.fixable && s.profile.savedSetup);
+      const unsaved = list.filter((s) => s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok && s.profile.lastCheck.fixable && !s.profile.savedSetup).length;
+      if (!bad.length) return toast(unsaved ? `Open Details and save the setup of each server first (${unsaved} not saved yet)` : 'Nothing to fix: run “Check all” first');
+      if (!confirm(`Fix ${bad.length} server(s) using the setup saved for each?${unsaved ? `\n\n${unsaved} server(s) without a saved setup are skipped.` : ''}\n\nChanged files are backed up as .dn-backup, and running servers restart.`)) return;
       for (const [i, s] of bad.entries()) {
         SH.bulk = `Fixing ${i + 1} / ${bad.length}: ${s.name}`;
         renderProtection();
-        await wgRun(`Fixing ${s.name} (${i + 1}/${bad.length})`, 'POST', `/api/shield/servers/${s.id}/fix`, { restart: true });
+        await wgRun(`Fixing ${s.name} (${i + 1}/${bad.length})`, 'POST', `/api/shield/servers/${s.id}/apply`, {});
       }
     } else {
       for (const [i, s] of list.entries()) {
         SH.bulk = `Checking ${i + 1} / ${list.length}: ${s.name}`;
         renderProtection();
-        await shCheck(s, true);
+        SH.det[s.id] = {};
+        await openDetails(s, true);
       }
     }
     SH.bulk = null;
@@ -2963,6 +2965,162 @@
         (!q || s.name.toLowerCase().includes(q) || s.ports.some((p) => String(p).includes(q)) || ((SH.data.owners || []).find((o) => o.id === s.user) || { username: '' }).username.toLowerCase().includes(q)) &&
         (!SH.nodeFilter || String(s.node) === SH.nodeFilter) &&
         (!SH.statusFilter || (SH.statusFilter === 'attention' ? s.needsSync || s.status === 'bypassed' || (s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok) : SH.statusFilter === 'off' ? s.status === 'off' || s.status === 'bypassed' : s.status === SH.statusFilter))
+    );
+  }
+
+  // ---- server details: pick the setup, see its guide as a live checklist, fix ----
+  function detBody(id) {
+    const st = SH.det[id];
+    const b = { setup: st.setup };
+    if (st.proxyId) b.proxyId = st.proxyId;
+    if (st.backendIds) b.backendIds = st.backendIds;
+    if (st.secret) b.secret = st.secret;
+    return b;
+  }
+  async function openDetails(s, quiet) {
+    SH.det[s.id] = SH.det[s.id] || {};
+    const st = SH.det[s.id];
+    st.loading = true;
+    if (!quiet) {
+      SH.open = `det:${s.id}`;
+      renderProtection();
+    }
+    const r = await fetch(`/api/shield/servers/${s.id}/details`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(detBody(s.id)), credentials: 'same-origin' })
+      .then((x) => x.json())
+      .catch((e) => ({ ok: false, error: e.message }));
+    st.loading = false;
+    if (r.ok) {
+      st.data = r.result;
+      st.error = null;
+      st.setup = r.result.setup;
+      if (r.result.proxy && r.result.proxy.id !== s.id) st.proxyId = r.result.proxy.id;
+      if (r.result.proxy && r.result.proxy.id === s.id) st.backendIds = r.result.backends.map((b) => b.id);
+      s.profile = { ...(s.profile || {}), lastCheck: { ok: r.result.counts.todo === 0, fixable: r.result.counts.fixable > 0, setup: r.result.setup, software: r.result.server.software, problems: r.result.steps.filter((x) => x.status === 'todo').map((x) => x.title) } };
+    } else st.error = r.error;
+    if (!quiet) renderProtection();
+    return r;
+  }
+  async function detApply(s, stepIds) {
+    const st = SH.det[s.id];
+    const n = stepIds ? stepIds.length : st.data.counts.fixable;
+    if (n && !confirm(`Apply ${n} change(s)?\n\nChanged files are backed up as .dn-backup, and changed servers restart${st.data.proxy ? ' (backends first, then the proxy)' : ''}.`)) return;
+    const r = await wgRun(`${n ? 'Applying' : 'Saving'} ${st.data.setups[st.setup].title} for ${s.name}`, 'POST', `/api/shield/servers/${s.id}/apply`, { ...detBody(s.id), stepIds: stepIds || undefined, saveOnly: !n });
+    if (r && r.ok) {
+      st.data = r.result;
+      await loadProtection();
+      SH.open = `det:${s.id}`;
+      renderProtection();
+    }
+  }
+  const STEP_ICON = { ok: '✓', todo: '✗', manual: '!', info: 'i' };
+  function detailsPanel(s) {
+    const st = SH.det[s.id] || {};
+    const close = el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = null; renderProtection(); } }, 'Close');
+    if (st.error) return el('div', { class: 'inline-form' }, el('div', { class: 'note sh-warn' }, st.error), close);
+    if (!st.data) return el('div', { class: 'inline-form' }, el('p', { class: 'muted' }, el('span', { class: 'dot live', style: 'margin-right:8px' }), `Reading ${s.name}’s files and the gateway routes…`));
+    const d = st.data;
+    const sv = d.server;
+    const reload = () => openDetails(s);
+
+    // what we know
+    const facts = el(
+      'div',
+      { class: 'sh-facts' },
+      el('div', {}, el('span', {}, 'Owner'), el('b', {}, d.owner ? d.owner.username : '—')),
+      el('div', {}, el('span', {}, 'Node · ports'), el('b', {}, `${sv.node} · ${sv.ports.join(', ')}`)),
+      el('div', {}, el('span', {}, 'Software'), el('b', {}, { velocity: 'Velocity', paper: 'Paper', 'paper-legacy': 'Paper (old)', spigot: 'Spigot / vanilla', other: 'not Minecraft', unknown: 'unknown' }[sv.software] || sv.software)),
+      el('div', {}, el('span', {}, 'Gateway route'), el('b', {}, sv.route.reached ? `${sv.route.gateways.join(', ')} · Java IP ${sv.route.javaRealIp ? 'on' : 'off'}${sv.route.udp ? ` · Bedrock IP ${sv.route.bedrockRealIp ? 'on' : 'off'}` : ''}` : 'none reaches it')),
+      el('div', {}, el('span', {}, 'Customers are shown'), el('b', {}, sv.join.length ? sv.join.map((j) => `${j.host}${j.ips && j.ips[0] !== j.host ? ` → ${j.ips.join(', ')}` : ''}${j.gateway ? ' ✓' : ' ✗'}`).join(', ') : 'no alias'))
+    );
+
+    // which setup
+    const choices = el(
+      'div',
+      { class: 'sh-setups' },
+      Object.entries(d.setups).map(([k, v]) =>
+        el(
+          'button',
+          { type: 'button', class: `sh-setup${d.setup === k ? ' on' : ''}`, onclick: () => { st.setup = k; st.data = null; renderProtection(); reload(); } },
+          el('b', {}, v.title, k === d.suggested ? el('span', { class: 'chip', style: 'margin-left:8px' }, 'suggested') : null, k === d.savedSetup ? el('span', { class: 'chip main', style: 'margin-left:6px' }, 'saved') : null),
+          el('small', {}, v.text)
+        )
+      )
+    );
+    const extras = [];
+    if (d.setup === 'network-local' && sv.software === 'velocity') {
+      const owned = d.candidates.backends.filter((x) => x.owner);
+      const others = d.candidates.backends.filter((x) => !x.owner);
+      const box = (x) =>
+        el('label', { class: 'fin-check' }, el('input', { type: 'checkbox', checked: d.backends.some((b) => b.id === x.id), onchange: (e) => { const cur = new Set(d.backends.map((b) => b.id)); e.target.checked ? cur.add(x.id) : cur.delete(x.id); st.backendIds = [...cur]; reload(); } }), ` ${x.name} · ${x.ports.join(', ')}${x.software && x.software !== 'paper' ? ` (${x.software})` : ''}`);
+      extras.push(
+        el(
+          'div',
+          { class: 'field' },
+          el('span', {}, 'Its Paper backends'),
+          owned.length ? owned.map(box) : el('small', { class: 'hint' }, 'This owner has no other servers.'),
+          others.length ? el('details', { class: 'sh-more' }, el('summary', {}, `Servers of other owners (${others.length})`), others.map(box)) : null
+        )
+      );
+    } else if (d.setup === 'network-local') {
+      extras.push(
+        wgField(
+          'Its Velocity proxy (on DreamNodes)',
+          el('select', { onchange: (e) => { st.proxyId = Number(e.target.value) || null; reload(); } }, el('option', { value: '' }, 'Pick the proxy…'), d.candidates.proxies.map((x) => el('option', { value: String(x.id), selected: d.proxy && d.proxy.id === x.id }, `${x.name} · ${x.ports.join(', ')}`)))
+        )
+      );
+    } else if (d.setup === 'network-remote') {
+      const inp = wgPwInput('secret');
+      inp.querySelector('input').placeholder = d.hasSecret ? 'Saved — paste a new one to change' : 'From forwarding.secret on their Velocity';
+      inp.querySelector('input').addEventListener('change', (e) => { st.secret = e.target.value.trim(); reload(); });
+      extras.push(wgField('Customer’s forwarding secret', inp, 'Used to set and check velocity.secret on this server. Stored encrypted.'));
+    }
+
+    // the guide, as a checklist
+    const rows = d.steps.map((x) =>
+      x.group
+        ? el('tr', { class: 'sh-stepgroup' }, el('td', { colspan: '4' }, x.title))
+        : el(
+            'tr',
+            { class: `sh-step ${x.status}` },
+            el('td', { class: 'sh-ico' }, el('span', {}, STEP_ICON[x.status])),
+            el(
+              'td',
+              {},
+              el('div', { class: 'sh-step-title' }, x.title),
+              x.detail ? el('div', { class: 'muted small' }, x.detail) : null,
+              x.copy ? el('div', { class: 'sh-copy mono' }, x.copy, el('button', { type: 'button', class: 'icon-btn inline', title: 'Copy', html: ICONS.copy, onclick: () => copy(x.copy) })) : null
+            ),
+            el('td', { class: 'mono small' }, x.now != null ? el('div', {}, el('span', { class: 'muted' }, 'now '), x.now) : null, x.need != null && x.status !== 'ok' ? el('div', {}, el('span', { class: 'muted' }, 'needs '), x.need) : null),
+            el(
+              'td',
+              { class: 'actions' },
+              x.status === 'todo' && x.edit
+                ? el('button', { class: `btn ${x.careful ? 'btn-danger' : 'btn-outline'} btn-sm`, type: 'button', title: x.careful || '', onclick: () => (!x.careful || confirm(`${x.title}\n\n${x.careful}\n\nDo it now?`)) && detApply(s, [x.id]) }, x.careful ? 'Fix (careful)' : 'Fix')
+                : null
+            )
+          )
+    );
+    const c = d.counts;
+    return el(
+      'div',
+      { class: 'inline-form sh-details' },
+      el('h3', {}, `${sv.name}`, ' ', el('span', { class: `pill ${c.todo ? 'failed' : 'success'}` }, c.todo ? `${c.todo} to do` : 'all set')),
+      facts,
+      el('div', { class: 'card-title', style: 'margin-top:16px' }, 'How is this server set up?'),
+      choices,
+      extras.length ? el('div', { class: 'row row-2', style: 'margin-top:12px' }, extras) : null,
+      el('div', { class: 'card-title', style: 'margin-top:18px' }, `Guide: ${d.setups[d.setup].title}`),
+      st.loading ? el('p', { class: 'muted small' }, 'Updating…') : null,
+      el('table', { class: 'nodes compact sh-steps' }, el('tbody', {}, rows)),
+      el(
+        'div',
+        { class: 'form-actions' },
+        c.fixable ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => detApply(s) }, `Fix all ${c.fixable} & restart`) : null,
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => detApply(s, []) }, d.savedSetup === d.setup ? 'Saved' : 'Save this setup'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: reload }, 'Re-check'),
+        close
+      ),
+      c.manual ? el('p', { class: 'muted small' }, `${c.manual} step(s) need you or the customer (marked !). Copy the lines shown.`) : null
     );
   }
 
@@ -3009,18 +3167,18 @@
         {},
         !lc
           ? el('span', { class: 'muted small' }, 'not checked')
-          : lc.software === 'other'
+          : lc.software === 'other' || lc.setup === 'other'
             ? el('span', { class: 'muted small', title: 'No Minecraft files: a bot, app, or a server never started' }, 'not Minecraft')
             : lc.ok
-              ? el('span', { class: 'chip main' }, '✓ matches')
-              : el('span', { class: 'chip bad', title: (lc.problems || []).join(' ') }, '⚠ mismatch')
+              ? el('span', { class: 'chip main', title: lc.setup && SH.data.setups && SH.data.setups[lc.setup] ? SH.data.setups[lc.setup].title : '' }, '✓ all set')
+              : el('span', { class: 'chip bad', title: (lc.problems || []).join('\n') }, `⚠ ${(lc.problems || []).length || ''} to do`.replace('  ', ' '))
       ),
       el(
         'td',
         { class: 'actions' },
         s.needsSync ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun(`Syncing ${s.name}`, 'POST', `/api/shield/servers/${s.id}/sync`) }, 'Sync') : null,
-        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: !d.settings.clientKey || s.suspended, title: d.settings.clientKey ? 'Read its config and compare with what the gateway sends' : 'Add a Client API key under Connections', onclick: () => shCheck(s) }, 'Check config'),
-        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { SH.open = `srv:${s.id}`; renderProtection(); } }, 'Settings')
+        el('button', { class: 'btn btn-outline btn-sm', type: 'button', disabled: !d.settings.clientKey || s.suspended, title: d.settings.clientKey ? 'Setup guide for this server: what it needs, what it has, fix it' : 'Add a Client API key under Connections', onclick: () => openDetails(s) }, 'Details'),
+        el('button', { class: 'btn btn-ghost btn-sm', type: 'button', title: 'Route / protection settings', onclick: () => { SH.open = `srv:${s.id}`; renderProtection(); } }, 'Route')
       )
     );
   }
@@ -3147,8 +3305,8 @@
       if (SH.open === `srv:${s.id}`) {
         if (!SH.forms[SH.open]) SH.forms[SH.open] = serverForm(s);
         rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '6' }, SH.forms[SH.open])));
-      } else if (SH.open === `check:${s.id}`) {
-        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '6' }, checkPanel(s))));
+      } else if (SH.open === `det:${s.id}`) {
+        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '6' }, detailsPanel(s))));
       }
     };
     if (SH.byOwner) {
@@ -3194,8 +3352,8 @@
           groupBox,
           el('span', { class: 'sh-spacer' }),
           SH.bulk ? el('span', { class: 'muted small' }, el('span', { class: 'dot live', style: 'margin-right:8px' }), SH.bulk) : null,
-          el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, onclick: () => shBulk('check') }, 'Check all configs'),
-          el('button', { class: 'btn btn-outline btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, onclick: () => shBulk('fix') }, 'Fix all mismatches')
+          el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, onclick: () => shBulk('check') }, 'Check all'),
+          el('button', { class: 'btn btn-outline btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, title: 'Only servers whose setup you saved in Details', onclick: () => shBulk('fix') }, 'Fix all (saved setups)')
         ),
         list.length
           ? el(
