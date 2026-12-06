@@ -1745,7 +1745,7 @@
           c.seen.add(j);
           // "2026-12-01T22:00:34+0530 host node[123]: 2026-12-01 16:30:34 [route] …" -> "[route] …"
           const msg = j.replace(/^\S+\s+\S+\s+\S+?:\s*/, '').replace(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\s+/, '');
-          line(/\[(error)\]|fail/i.test(msg) ? 'error' : /\[(reject|warn)\]/.test(msg) ? 'warn' : /\[route\]/.test(msg) ? 'out' : 'arrow', msg);
+          line(/\[(error)\]|fail/i.test(msg) ? 'error' : /\[(reject|warn|drop)\]/.test(msg) ? 'warn' : /\[route\]/.test(msg) ? 'out' : 'arrow', msg);
         }
         if (c.seen.size > 3000) c.seen = new Set([...c.seen].slice(-1000));
         bar.replaceChildren(

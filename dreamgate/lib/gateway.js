@@ -122,7 +122,13 @@ class Gateway {
         opened.push(port);
         finish();
       });
-      server.once('error', (e) => {
+      server.on('error', (e) => {
+        if (entry.state === 'listening') {
+          // runtime error on a working port (e.g. accept failing): log it, keep serving
+          this.log('error', `port ${port}: ${e.code || e.message}`);
+          return;
+        }
+        if (entry.state === 'error') return;
         entry.state = 'error';
         entry.error = e.code === 'EADDRINUSE' ? 'port already in use by another program' : e.code === 'EMFILE' ? 'too many open files (raise LimitNOFILE)' : e.message;
         // only report ports whose problem is new (retries and repeat reloads stay quiet)
@@ -202,6 +208,7 @@ class Gateway {
     let buf = Buffer.alloc(0);
     let done = false;
     client.setNoDelay(true);
+    client.setKeepAlive(true, 15000);
 
     const cleanupClient = () => {
       const n = (this.perIp.get(ip) || 1) - 1;
@@ -313,7 +320,19 @@ class Gateway {
 
     const backend = net.connect({ host: bHost, port: bPort });
     backend.setNoDelay(true);
+    backend.setKeepAlive(true, 15000);
     backend.setTimeout(this.opts.connectTimeoutMs);
+
+    // Who ended the connection first, and why — logged when it closes, so random
+    // disconnects can be traced to the player's side or the server's side.
+    const t0 = Date.now();
+    let first = null; // { side: 'player' | 'server', how: 'quit' | 'closed' | <error code> }
+    const mark = (side, how) => {
+      if (!first) first = { side, how };
+    };
+    client.on('end', () => mark('player', 'quit'));
+    client.on('error', (e) => mark('player', e.code || e.message));
+    backend.on('end', () => mark('server', 'closed'));
 
     backend.once('connect', () => {
       settled = true;
@@ -352,7 +371,10 @@ class Gateway {
         backend.destroy();
       } else killBoth();
     });
-    backend.once('error', (e) => {
+    backend.on('error', (e) => {
+      if (settled) mark('server', e.code || e.message);
+      if (backend._dgErrorSeen) return; // a socket can error more than once; handle it once, never crash
+      backend._dgErrorSeen = true;
       if (!settled) {
         this.stats.rejected += 1;
         this.log('reject', `${ip}: backend ${target} error (${e.code || e.message})`);
@@ -361,8 +383,19 @@ class Gateway {
       } else killBoth();
     });
     backend.once('close', () => client.destroy());
-    client.once('close', () => backend.destroy());
-    client.once('error', () => {});
+    client.once('close', () => {
+      backend.destroy();
+      if (!settled || raw) return;
+      const secs = Math.round((Date.now() - t0) / 1000);
+      const dur = secs >= 3600 ? `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m` : secs >= 60 ? `${Math.floor(secs / 60)}m ${secs % 60}s` : `${secs}s`;
+      const f = first || { side: 'unknown', how: 'closed' };
+      const normal = f.how === 'quit' || (f.side === 'server' && f.how === 'closed');
+      const what =
+        f.how === 'quit' ? 'player left' : f.side === 'server' && f.how === 'closed' ? 'server closed it (kick/stop)' : `cut on the ${f.side} side (${f.how})`;
+      // normal leaves are verbose-only; anything that looks like a network drop is always logged
+      this.log(normal ? 'route' : 'drop', `${ip} -> ${route.name} (${target}): ${what} after ${dur}`);
+      if (!normal) this.stats.drops = (this.stats.drops || 0) + 1;
+    });
   }
 }
 

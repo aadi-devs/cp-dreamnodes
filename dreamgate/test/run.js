@@ -620,6 +620,53 @@ function client(port, host, { nextState = 2, name = 'Tester', split = false } = 
   bp.close();
   geyser.sock.close();
 
+  // 14. Drop diagnostics: who cut a Java connection, and the gateway never crashes on resets
+  {
+    const logs = [];
+    const R2 = new RouteTable(routesFile);
+    const gw2 = new Gateway(R2, { log: (k, m) => logs.push(`[${k}] ${m}`) });
+    await new Promise((r) => gw2.listen(0, '127.0.0.1', r));
+    const g2 = gw2.server.address().port;
+    const socks = [];
+    const be = net.createServer((sock) => { socks.push(sock); sock.on('error', () => {}); sock.on('data', () => {}); });
+    await new Promise((r) => be.listen(0, '127.0.0.1', r));
+    fs.writeFileSync(routesFile, JSON.stringify({ routes: [{ name: 'Drop', host: 'drop.dreamnodes.cloud', backend: `127.0.0.1:${be.address().port}` }] }));
+    R2.load();
+    const player = () =>
+      new Promise((resolve) => {
+        const c = net.connect(g2, '127.0.0.1', () => { c.write(handshake('drop.dreamnodes.cloud', 2)); c.write(loginStart('Dropper')); });
+        c.on('error', () => {});
+        setTimeout(() => resolve(c), 150);
+      });
+    // server side resets the connection (like the node / its network dropping it)
+    await player();
+    socks[socks.length - 1].resetAndDestroy();
+    await wait(150);
+    check('server-side reset logged as a drop on the server side', logs.some((l) => l.startsWith('[drop]') && /cut on the server side \(ECONNRESET\)/.test(l)));
+    // player side resets (like the player's network / the front path dropping it)
+    const c2 = await player();
+    c2.resetAndDestroy();
+    await wait(150);
+    check('player-side reset logged as a drop on the player side', logs.some((l) => l.startsWith('[drop]') && /cut on the player side \(ECONNRESET\)/.test(l)));
+    // normal leave is not a drop
+    const c3 = await player();
+    c3.end();
+    await wait(150);
+    check('a normal leave is logged as "player left", not a drop', logs.some((l) => l.startsWith('[route]') && /player left/.test(l)) && gw2.stats.drops === 2);
+    // a backend error after the connection is up must not throw (process would crash)
+    let crashed = null;
+    const onCrash = (e) => (crashed = e);
+    process.once('uncaughtException', onCrash);
+    await player();
+    const s = socks[socks.length - 1];
+    s.destroy(new Error('boom'));
+    await wait(150);
+    process.removeListener('uncaughtException', onCrash);
+    check('gateway survives backend errors without crashing', crashed === null);
+    gw2.close();
+    be.close();
+  }
+
   console.log(`\nAll ${passed} checks passed.`);
   gateway.close();
   admin.close();

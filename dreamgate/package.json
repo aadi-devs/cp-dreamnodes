@@ -1,6 +1,6 @@
 {
   "name": "dreamgate",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "private": true,
   "description": "Minecraft Java gateway — route players by domain, port or IP from one protected front to many backends",
   "main": "index.js",

@@ -55,8 +55,21 @@ gateway.listen(CONF.listenPort, CONF.listenHost, () => {
   syncPorts();
 });
 routes.on('reload', syncPorts);
+let mainUp = false;
+gateway.server.once('listening', () => (mainUp = true));
 gateway.server.on('error', (e) => {
-  log('error', `cannot bind ${CONF.listenHost}:${CONF.listenPort}: ${e.message}`);
+  if (!mainUp) {
+    // could not open the main port at startup: nothing to serve, let systemd retry
+    log('error', `cannot bind ${CONF.listenHost}:${CONF.listenPort}: ${e.message}`);
+    process.exit(1);
+  }
+  // a runtime error on the main port must not take every player down
+  log('error', `main port ${CONF.listenPort}: ${e.code || e.message}`);
+});
+
+// If something unexpected does crash the process, say so clearly in the log first.
+process.on('uncaughtException', (e) => {
+  log('error', `CRASH (DreamGate will restart): ${e && e.stack ? e.stack : e}`);
   process.exit(1);
 });
 
@@ -75,7 +88,7 @@ if (CONF.adminToken && CONF.adminToken.length >= 16) {
 if (!QUIET) {
   setInterval(() => {
     const s = gateway.stats;
-    log('info', `stats: active ${s.active}, routed ${s.routed}, rejected ${s.rejected}, accepted ${s.accepted}`);
+    log('info', `stats: active ${s.active}, routed ${s.routed}, rejected ${s.rejected}, accepted ${s.accepted}, drops ${s.drops || 0}`);
   }, 60000).unref();
 }
 
