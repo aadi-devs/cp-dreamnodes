@@ -533,3 +533,25 @@ body.partner-mode .nav-ext { display: none !important; }
 .fin-head-actions select, .fin-filters select { width: auto; min-width: 160px; }
 .fin-filters input[type=search] { width: auto; }
 input[type=date] { color-scheme: dark; }
+
+/* ---------- Protection ---------- */
+#shield > .card { margin-bottom: 18px; }
+.sh-tabs { margin: 0 0 18px; }
+.sh-badge { display: inline-block; margin-left: 8px; min-width: 18px; padding: 1px 6px; border-radius: 999px; background: rgba(245, 158, 11, .18); color: var(--accent-gold); font: 600 11px var(--font-mono); }
+.sh-stats { margin-bottom: 18px; grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.sh-stats .fin-stat b { font-size: 26px; }
+.sh-stats small { font-size: 12.5px; }
+.sh-bad b { color: var(--accent-gold); }
+.sh-warn { background: rgba(245, 158, 11, .06); border-color: rgba(245, 158, 11, .3); color: #fcd34d; }
+.sh-badtext { color: #fca5a5; }
+.sh-formrow > td { padding-top: 0; }
+.sh-formrow .inline-form { margin-top: 4px; }
+.sh-toggles { gap: 8px 24px; margin: 6px 0 14px; }
+.sh-bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.sh-bar input[type=search] { flex: 1 1 220px; max-width: 320px; }
+.sh-bar select { width: auto; }
+.sh-spacer { flex: 1; }
+.sh-problems { margin: 10px 0 4px 18px; color: #fcd34d; font-size: 13px; line-height: 1.6; }
+.sh-howto { margin: 6px 0 0 18px; line-height: 1.9; color: var(--text-muted); }
+.sh-howto b { color: var(--text-main); }
+@media (max-width: 1000px) { .sh-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

@@ -56,6 +56,10 @@
           <span class="nav-badge" id="running-badge" hidden></span>
         </a>
         <div class="nav-label" style="margin-top:18px">Network</div>
+        <a href="#/protection" data-nav="protection">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
+          Protection
+        </a>
         <a href="#/tunnels" data-nav="tunnels">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M8 12h8"/><path d="m13 9 3 3-3 3"/></svg>
           WireGuard tunnels
@@ -420,6 +424,30 @@
       </section>
 
       <!-- ============ DREAMGATE ============ -->
+      <!-- ============ PROTECTION ============ -->
+      <section id="view-protection" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Network</div>
+            <h1>DDoS Protection</h1>
+            <p class="muted">Put any Pterodactyl node, or a single server, behind a DreamGate gateway in one click. The panel sets up the route, locks the node’s firewall, shows the shield IP to customers and fixes each server’s real-IP settings. Move anything to another gateway whenever you want.</p>
+          </div>
+          <div class="hub-actions">
+            <button class="btn btn-ghost" id="sh-refresh" type="button">Refresh</button>
+            <button class="btn btn-outline" id="sh-verify" type="button">Check everything</button>
+          </div>
+        </header>
+        <div id="shield"></div>
+        <div class="card glass activity" hidden>
+          <div class="terminal-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="small act-title">Activity</span>
+            <button class="btn btn-ghost btn-sm act-close" type="button" style="margin-left:auto">Close</button>
+          </div>
+          <div class="terminal mono act-log" style="height:auto;max-height:340px"></div>
+        </div>
+      </section>
+
       <section id="view-gateway" class="view" hidden>
         <header class="page-head">
           <div>

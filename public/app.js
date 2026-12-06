@@ -139,6 +139,7 @@
     $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === (view === 'job' ? 'history' : view)));
     if (view === 'job' && id) return showJob(id);
     if (view === 'history') return showHistory();
+    if (view === 'protection') return showProtection();
     if (view === 'tunnels') return showTunnels();
     if (view === 'gateway') return showGateways();
     if (view === 'guide') return showGuide();
@@ -2435,6 +2436,693 @@
   }
 
   // ---------------------------------------------------------------------------
+  // ---------------------------------------------------------------------------
+  // Protection: one-click DDoS protection for Pterodactyl nodes and servers
+  // ---------------------------------------------------------------------------
+  const SH = { data: null, tab: null, open: null, forms: {}, checks: {}, q: '', nodeFilter: '', statusFilter: '', bulk: null, error: null };
+
+  function shToggle(name, checked, title, hint, attrs = {}) {
+    return el(
+      'label',
+      { class: 'toggle' },
+      el('input', { type: 'checkbox', name, checked: Boolean(checked), ...attrs }),
+      el('span', { class: 'toggle-ui', 'aria-hidden': 'true' }),
+      el('span', {}, el('strong', {}, title), hint ? el('small', { class: 'hint' }, hint) : null)
+    );
+  }
+  const shGw = (id) => (SH.data && SH.data.gateways.find((g) => g.id === id)) || null;
+  const shGwOptions = (selected) => [
+    el('option', { value: '' }, 'Pick a gateway…'),
+    ...SH.data.gateways.map((g) => el('option', { value: g.id, selected: g.id === selected }, `${g.name} (${g.ip})`)),
+  ];
+  const shTri = (name, value, inheritLabel) =>
+    el(
+      'select',
+      { name },
+      el('option', { value: 'inherit', selected: value === null || value === undefined }, inheritLabel),
+      el('option', { value: 'on', selected: value === true }, 'On'),
+      el('option', { value: 'off', selected: value === false }, 'Off')
+    );
+  const triVal = (v) => (v === 'on' ? true : v === 'off' ? false : null);
+
+  async function showProtection() {
+    $('#view-protection').hidden = false;
+    await loadProtection();
+  }
+
+  async function loadProtection() {
+    const root = $('#shield');
+    if (!SH.data) root.replaceChildren(el('div', { class: 'card glass' }, el('p', { class: 'muted' }, 'Loading nodes and servers from Pterodactyl…')));
+    try {
+      SH.data = await api('GET', '/api/shield');
+      SH.error = SH.data.error || null;
+    } catch (e) {
+      SH.error = e.message;
+      if (!SH.data) {
+        root.replaceChildren(el('div', { class: 'card glass empty' }, el('h3', {}, 'Couldn’t load Protection'), el('p', {}, e.message)));
+        return;
+      }
+    }
+    if (!SH.tab) SH.tab = SH.data.connected ? 'overview' : 'connections';
+    renderProtection();
+  }
+
+  async function shRun(title, method, url, body) {
+    const r = await wgRun(title, method, url, body);
+    if (r && r.ok) {
+      SH.open = null;
+      SH.forms = {};
+      await loadProtection();
+    } else if (r && r.fields) {
+      const f = $('.view:not([hidden]) form.sh-open');
+      if (f) markErrors(f, r.fields);
+    }
+    return r;
+  }
+
+  function shTabs() {
+    const d = SH.data;
+    const attention = d.connected ? shAttention().length : 0;
+    const tabs = [
+      ['overview', 'Overview'],
+      ['nodes', `Nodes${d.nodes.length ? ` · ${d.nodes.length}` : ''}`],
+      ['servers', `Servers${d.servers.length ? ` · ${d.servers.length}` : ''}`],
+      ['connections', 'Connections'],
+    ];
+    return el(
+      'div',
+      { class: 'fin-seg sh-tabs', role: 'tablist' },
+      tabs.map(([k, label]) =>
+        el(
+          'button',
+          { type: 'button', class: `fin-seg-btn${SH.tab === k ? ' on' : ''}`, role: 'tab', 'aria-selected': String(SH.tab === k), onclick: () => { SH.tab = k; SH.open = null; renderProtection(); } },
+          label,
+          k === 'overview' && attention ? el('span', { class: 'sh-badge' }, String(attention)) : null
+        )
+      )
+    );
+  }
+
+  function shAttention() {
+    const d = SH.data;
+    const out = [];
+    for (const n of d.nodes) if (n.needsApply) out.push({ kind: 'node', n, text: `Node “${n.name}”: its saved protection isn’t fully applied.` });
+    for (const s of d.servers) {
+      if (s.needsSync) out.push({ kind: 'sync', s, text: `“${s.name}”: routes don’t match its settings (moved node or changed ports?).` });
+      if (s.status !== 'off' && s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok) out.push({ kind: 'config', s, text: `“${s.name}”: ${s.profile.lastCheck.problems[0] || 'config doesn’t match'}` });
+    }
+    return out;
+  }
+
+  function renderProtection() {
+    const root = $('#shield');
+    if (!root || !SH.data) return;
+    const d = SH.data;
+    const parts = [shTabs()];
+    if (SH.error) parts.push(el('div', { class: 'note sh-warn' }, `Pterodactyl: ${SH.error}`));
+    if (!d.connected && SH.tab !== 'connections') SH.tab = 'connections';
+    if (SH.tab === 'overview') parts.push(...shOverview());
+    else if (SH.tab === 'nodes') parts.push(...shNodes());
+    else if (SH.tab === 'servers') parts.push(...shServers());
+    else parts.push(...shConnections());
+    root.replaceChildren(...parts);
+  }
+
+  // ---- overview ----
+  function shOverview() {
+    const d = SH.data;
+    const pn = d.nodes.filter((n) => n.profile && n.profile.protected).length;
+    const ps = d.servers.filter((s) => s.status === 'protected').length;
+    const partial = d.servers.filter((s) => s.status === 'partial').length;
+    const att = shAttention();
+    const stats = el(
+      'div',
+      { class: 'fin-stats sh-stats' },
+      el('div', { class: 'card glass fin-stat' }, el('span', {}, 'Nodes protected'), el('b', {}, `${pn} / ${d.nodes.length}`), el('small', { class: 'muted' }, pn ? 'whole port range behind the shield' : 'protect a node in one click')),
+      el('div', { class: 'card glass fin-stat' }, el('span', {}, 'Servers protected'), el('b', {}, `${ps} / ${d.servers.length}`), el('small', { class: 'muted' }, partial ? `${partial} only partly (some ports outside)` : 'every port of each server')),
+      el('div', { class: `card glass fin-stat${att.length ? ' sh-bad' : ''}` }, el('span', {}, 'Needs attention'), el('b', {}, String(att.length)), el('small', { class: 'muted' }, att.length ? 'see below' : 'all good')),
+      el('div', { class: 'card glass fin-stat' }, el('span', {}, 'Gateways'), el('b', {}, String(d.gateways.length)), el('small', { class: 'muted' }, d.gateways.map((g) => g.name).join(', ') || 'add one on the DreamGate page'))
+    );
+    const attCard = el(
+      'div',
+      { class: 'card glass' },
+      el('div', { class: 'card-title' }, 'Needs attention'),
+      att.length
+        ? el(
+            'table',
+            { class: 'nodes compact' },
+            el(
+              'tbody',
+              {},
+              att.map((a) =>
+                el(
+                  'tr',
+                  {},
+                  el('td', {}, a.text),
+                  el(
+                    'td',
+                    { class: 'actions' },
+                    a.kind === 'node'
+                      ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'nodes'; SH.open = `node:${a.n.id}`; renderProtection(); } }, 'Open')
+                      : a.kind === 'sync'
+                        ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun(`Syncing ${a.s.name}`, 'POST', `/api/shield/servers/${a.s.id}/sync`) }, 'Sync')
+                        : a.s.profile.lastCheck.fixable === false
+                          ? el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.open = `srv:${a.s.id}`; renderProtection(); } }, 'Settings')
+                          : el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shFix(a.s) }, 'Fix config')
+                  )
+                )
+              )
+            )
+          )
+        : el('p', { class: 'muted' }, 'Nothing to fix. Use “Check everything” to compare the gateways with what’s saved here.')
+    );
+    const log = el(
+      'div',
+      { class: 'card glass' },
+      el('div', { class: 'card-title' }, 'Activity'),
+      d.log.length
+        ? el(
+            'table',
+            { class: 'nodes compact' },
+            el(
+              'tbody',
+              {},
+              d.log.map((x) =>
+                el(
+                  'tr',
+                  {},
+                  el('td', { class: 'muted small', style: 'white-space:nowrap' }, new Date(x.ts).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })),
+                  el('td', {}, el('b', {}, x.target)),
+                  el('td', { class: x.ok ? '' : 'sh-badtext' }, x.detail)
+                )
+              )
+            )
+          )
+        : el('p', { class: 'muted' }, 'Nothing yet.')
+    );
+    return [stats, attCard, log];
+  }
+
+  // ---- nodes ----
+  function nodeForm(n) {
+    const p = n.profile || {};
+    const panelSsh = Boolean(SH.data.settings.panelSsh);
+    const f = el(
+      'form',
+      { class: 'inline-form sh-open', novalidate: true },
+      el('h3', {}, p.protected ? `Protection for ${n.name}` : `Protect ${n.name}`),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Gateway', el('select', { name: 'gatewayId' }, shGwOptions(p.gatewayId)), 'Players connect to this gateway’s IP. Change it to move the node to another gateway.'),
+        wgField('Node address', wgInput('address', { value: p.address || '', placeholder: '34.131.69.55' }), 'The node’s public IP. DreamGate forwards players here.'),
+        wgField('Port range', wgInput('range', { value: p.range || '25500-40000', placeholder: '25500-40000' }), 'Every port in it goes to the same port on the node.')
+      ),
+      el(
+        'div',
+        { class: 'row row-2 sh-toggles' },
+        shToggle('javaRealIp', p.javaRealIp !== undefined ? p.javaRealIp : true, 'Java real player IP', 'Servers need proxy-protocol on; Check config sets it for you. You can switch it off per server.'),
+        shToggle('udp', p.udp !== false, 'Forward UDP', 'Bedrock (Geyser) and Simple Voice Chat.'),
+        shToggle('bedrockRealIp', Boolean(p.bedrockRealIp), 'Bedrock real player IP', 'Every Geyser in the range must trust the shield. Usually better per server.'),
+        shToggle('anyTcp', p.anyTcp !== false, 'Any TCP too', 'Web maps, Votifier and plugin ports pass through as plain TCP.'),
+        shToggle('aliases', p.aliases !== false, 'Show the shield IP in Pterodactyl', panelSsh ? 'Sets the allocations’ IP alias, so customers see the gateway address.' : 'Needs the panel server’s SSH login (Connections tab). Skipped until then.'),
+        shToggle('firewall', Boolean(p.firewall), 'Lock the node’s firewall', p.ssh ? `Only the gateway (and private networks) can reach the range. Logged in as root@${p.ssh.host}.` : 'Blocks direct attacks on the node. Add the node’s SSH login first (button below).')
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, p.protected ? 'Apply changes' : 'Protect node'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = `ssh:${n.id}`; renderProtection(); } }, p.ssh ? 'Change SSH login' : 'Add SSH login'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = null; delete SH.forms[`node:${n.id}`]; renderProtection(); } }, 'Cancel')
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const moving = p.protected && p.gatewayId && v.gatewayId !== p.gatewayId;
+      if (moving && !confirm(`Move ${n.name} from ${(shGw(p.gatewayId) || {}).name || 'its gateway'} to ${(shGw(v.gatewayId) || {}).name}?\n\nThe new route comes up first, then the old one is removed. Players using the old IP must switch to the new one.`)) return;
+      if (v.firewall && !p.firewall && !confirm(`Lock ${n.name}'s firewall?\n\nAfter this, ports ${v.range} only accept connections from the gateway and private networks. Anyone joining the node's own IP directly is blocked.`)) return;
+      await shRun(`${p.protected ? (moving ? 'Moving' : 'Updating') : 'Protecting'} ${n.name}`, 'POST', `/api/shield/nodes/${n.id}/protect`, v);
+    });
+    return f;
+  }
+
+  function sshForm(n) {
+    const f = el(
+      'form',
+      { class: 'inline-form sh-open', novalidate: true },
+      el('h3', {}, `SSH login for ${n.name}`),
+      el('p', { class: 'muted small' }, 'Used only for the firewall lock. The password is used once to install a key and is not stored.'),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Node IP', wgInput('host', { value: (n.profile && n.profile.address) || '', placeholder: '34.131.69.55' })),
+        wgField('SSH port', wgInput('sshPort', { value: '22', inputmode: 'numeric' })),
+        wgField('Root password', wgPwInput('password'))
+      ),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save login'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = `node:${n.id}`; renderProtection(); } }, 'Back'))
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await wgRun(`SSH login for ${n.name}`, 'POST', `/api/shield/nodes/${n.id}/ssh`, wgFormValues(f));
+      if (r && r.ok) {
+        SH.open = `node:${n.id}`;
+        delete SH.forms[`node:${n.id}`];
+        await loadProtection();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function shNodes() {
+    const d = SH.data;
+    if (!d.nodes.length) return [el('div', { class: 'card glass empty' }, el('h3', {}, 'No nodes'), el('p', {}, 'Pterodactyl has no nodes yet.'))];
+    if (!d.gateways.length) return [el('div', { class: 'card glass empty' }, el('h3', {}, 'Add a gateway first'), el('p', {}, 'Protection runs through DreamGate. Add your protected VPS on the DreamGate page, then come back.'), el('a', { class: 'btn btn-primary', href: '#/gateway' }, 'Open DreamGate'))];
+    const rows = [];
+    for (const n of d.nodes) {
+      const p = n.profile;
+      const on = p && p.protected;
+      rows.push(
+        el(
+          'tr',
+          {},
+          el('td', {}, el('div', { style: 'font-weight:600' }, n.name), el('div', { class: 'muted small mono' }, n.fqdn)),
+          el('td', {}, String(n.servers)),
+          el(
+            'td',
+            {},
+            el('span', { class: `pill ${on ? (n.needsApply ? 'failed' : 'success') : ''}` }, on ? (n.needsApply ? 'apply needed' : 'protected') : 'not protected'),
+            on ? el('div', { class: 'muted small', style: 'margin-top:6px' }, 'via ', el('b', {}, n.gateway ? `${n.gateway.name} (${n.gateway.ip})` : 'missing gateway')) : null,
+            on ? el('div', { class: 'muted small mono' }, `${p.range} → ${p.address}`) : null
+          ),
+          el(
+            'td',
+            {},
+            on
+              ? el(
+                  'div',
+                  { class: 'chips', style: 'margin-top:0' },
+                  el('span', { class: `chip${p.javaRealIp ? ' main' : ''}` }, `Java IP ${p.javaRealIp ? 'on' : 'off'}`),
+                  p.udp ? el('span', { class: `chip${p.bedrockRealIp ? ' main' : ''}` }, `UDP · Bedrock IP ${p.bedrockRealIp ? 'on' : 'off'}`) : el('span', { class: 'chip' }, 'no UDP'),
+                  p.firewall ? el('span', { class: 'chip used' }, 'firewall locked') : el('span', { class: 'chip' }, 'firewall open'),
+                  p.aliases ? el('span', { class: 'chip' }, 'shield IP shown') : null
+                )
+              : el('span', { class: 'muted small' }, '—')
+          ),
+          el(
+            'td',
+            { class: 'actions' },
+            el('button', { class: `btn ${on ? 'btn-ghost' : 'btn-primary'} btn-sm`, type: 'button', onclick: () => { SH.open = `node:${n.id}`; renderProtection(); } }, on ? 'Settings' : 'Protect'),
+            on
+              ? el(
+                  'button',
+                  {
+                    class: 'btn btn-danger btn-sm',
+                    type: 'button',
+                    onclick: () => {
+                      if (!confirm(`Remove protection from ${n.name}?\n\nIts route on ${n.gateway ? n.gateway.name : 'the gateway'} is deleted, so players can no longer join through the shield${p.firewall ? ', and the firewall lock is lifted' : ''}.`)) return;
+                      shRun(`Removing protection from ${n.name}`, 'DELETE', `/api/shield/nodes/${n.id}/protect`);
+                    },
+                  },
+                  'Remove'
+                )
+              : null
+          )
+        )
+      );
+      if (SH.open === `node:${n.id}`) {
+        if (!SH.forms[SH.open]) SH.forms[SH.open] = nodeForm(n);
+        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '5' }, SH.forms[SH.open])));
+      } else if (SH.open === `ssh:${n.id}`) {
+        if (!SH.forms[SH.open]) SH.forms[SH.open] = sshForm(n);
+        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '5' }, SH.forms[SH.open])));
+      }
+    }
+    return [
+      el(
+        'div',
+        { class: 'card glass' },
+        el('div', { class: 'card-title' }, 'Nodes'),
+        el('p', { class: 'muted small' }, 'Protecting a node puts its whole port range behind a gateway with one route. Servers on it are covered right away; use the Servers tab to change real-IP settings for one server or to fix its config.'),
+        el('table', { class: 'nodes' }, el('thead', {}, el('tr', {}, el('th', {}, 'Node'), el('th', {}, 'Servers'), el('th', {}, 'Protection'), el('th', {}, 'Settings'), el('th', {}))), el('tbody', {}, rows))
+      ),
+    ];
+  }
+
+  // ---- servers ----
+  function serverForm(s) {
+    const p = s.profile || {};
+    const node = SH.data.nodes.find((n) => n.id === s.node);
+    const nodeOn = node && node.profile && node.profile.protected;
+    const mode = el(
+      'select',
+      { name: 'mode' },
+      el('option', { value: 'inherit', selected: (p.mode || 'inherit') === 'inherit' }, nodeOn ? `Use its node’s protection (${node.name})` : `Use its node’s protection (${node ? node.name : 'node'} isn’t protected)`),
+      el('option', { value: 'own', selected: p.mode === 'own' }, 'Protect this server on its own')
+    );
+    const own = el(
+      'div',
+      { class: 'row row-2' },
+      wgField('Gateway', el('select', { name: 'gatewayId' }, shGwOptions(p.gatewayId)), 'Only this server’s ports get routes on it.'),
+      wgField('Node address', wgInput('address', { value: p.address || (node && node.profile && node.profile.address) || '', placeholder: '34.131.69.55' }), 'The public IP of the node this server runs on.')
+    );
+    const sync = () => (own.hidden = mode.value !== 'own');
+    mode.addEventListener('change', sync);
+    sync();
+    const roleSel = el(
+      'select',
+      { name: 'role' },
+      el('option', { value: '', selected: !p.role }, 'Auto-detect'),
+      Object.entries(SH.data.roles).map(([k, label]) => el('option', { value: k, selected: p.role === k }, label))
+    );
+    const nodeJava = nodeOn ? (node.profile.javaRealIp ? 'on' : 'off') : 'on';
+    const nodeBed = nodeOn ? (node.profile.bedrockRealIp ? 'on' : 'off') : 'off';
+    const f = el(
+      'form',
+      { class: 'inline-form sh-open', novalidate: true },
+      el('h3', {}, `Protection for ${s.name}`),
+      el('div', { class: 'row row-2' }, wgField('Protection', mode), wgField('What this server is', roleSel, 'Decides which real-IP setting its config needs. Auto works for most.')),
+      own,
+      el(
+        'div',
+        { class: 'row row-2' },
+        wgField('Java real player IP', shTri('javaRealIp', p.javaRealIp, `Same as node (${nodeJava})`), 'Off for a backend that only its Velocity connects to.'),
+        wgField('Bedrock real player IP', shTri('bedrockRealIp', p.bedrockRealIp, `Same as node (${nodeBed})`), 'On if this server runs Geyser and you want Bedrock players’ IPs.')
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save & apply'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = null; delete SH.forms[`srv:${s.id}`]; renderProtection(); } }, 'Cancel')
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      await shRun(`Saving ${s.name}`, 'PUT', `/api/shield/servers/${s.id}`, { ...v, javaRealIp: triVal(v.javaRealIp), bedrockRealIp: triVal(v.bedrockRealIp) });
+    });
+    return f;
+  }
+
+  async function shCheck(s, quiet) {
+    const r = quiet
+      ? await fetch(`/api/shield/servers/${s.id}/check`, { credentials: 'same-origin' }).then((x) => x.json()).catch((e) => ({ ok: false, error: e.message }))
+      : await wgRun(`Checking ${s.name}`, 'GET', `/api/shield/servers/${s.id}/check`);
+    if (r) SH.checks[s.id] = r.ok ? r.result : { error: r.error };
+    if (r && r.ok && s.profile !== undefined) {
+      s.profile = { ...(s.profile || {}), lastCheck: { ok: r.result.ok, fixable: r.result.fixable, problems: r.result.problems, software: r.result.software, role: r.result.role } };
+    }
+    if (!quiet) {
+      SH.open = `check:${s.id}`;
+      renderProtection();
+    }
+    return r;
+  }
+
+  async function shFix(s) {
+    if (!confirm(`Fix ${s.name}'s config so it matches DreamGate?\n\nThe changed file is backed up as .dn-backup, and the server restarts if it's running.`)) return;
+    const r = await wgRun(`Fixing ${s.name}`, 'POST', `/api/shield/servers/${s.id}/fix`, { restart: true });
+    if (r && r.ok) {
+      delete SH.checks[s.id];
+      await loadProtection();
+    }
+  }
+
+  function checkPanel(s) {
+    const c = SH.checks[s.id];
+    if (!c) return null;
+    if (c.error) return el('div', { class: 'note sh-warn' }, c.error);
+    const SW = { paper: 'Paper', 'paper-legacy': 'Paper (old, paper.yml)', velocity: 'Velocity', spigot: 'Spigot / vanilla', unknown: 'unknown' };
+    const val = (v) => (v === true ? 'true' : v === false ? 'false' : v === 'partial' ? 'partly' : 'not found');
+    const rows = [];
+    if (c.java && c.java.file) rows.push(['Java', `${c.java.file} → ${c.java.setting}`, val(c.java.current), String(c.java.expected), c.java.current === c.java.expected]);
+    if (c.bedrock) rows.push(['Bedrock (Geyser)', `${c.bedrock.file} (${c.bedrock.format} config)`, val(c.bedrock.current), String(c.bedrock.expected), c.bedrock.current === c.bedrock.expected]);
+    return el(
+      'div',
+      { class: 'inline-form' },
+      el('h3', {}, `Config of ${s.name}`, ' ', el('span', { class: `pill ${c.ok ? 'success' : 'failed'}` }, c.ok ? 'matches DreamGate' : 'mismatch')),
+      el('p', { class: 'muted small' }, `${SW[c.software] || c.software} · ${SH.data.roles[c.role] || c.role}${c.guessedRole !== c.role ? ` (auto-detect says: ${SH.data.roles[c.guessedRole]})` : ''} · ${c.protected ? `DreamGate sends: Java real IP ${c.want.javaRealIp ? 'on' : 'off'}, Bedrock real IP ${c.want.bedrockRealIp ? 'on' : 'off'}` : 'not protected: no PROXY header is sent'}`),
+      rows.length
+        ? el(
+            'table',
+            { class: 'nodes compact' },
+            el('thead', {}, el('tr', {}, el('th', {}, 'Edition'), el('th', {}, 'Setting'), el('th', {}, 'Now'), el('th', {}, 'Needs'))),
+            el('tbody', {}, rows.map(([a, b, cur, need, good]) => el('tr', {}, el('td', {}, a), el('td', { class: 'mono' }, b), el('td', { class: good ? '' : 'sh-badtext' }, cur), el('td', {}, need))))
+          )
+        : null,
+      c.problems.length ? el('ul', { class: 'sh-problems' }, c.problems.map((p) => el('li', {}, p))) : null,
+      el(
+        'div',
+        { class: 'form-actions' },
+        !c.ok && ((c.java && c.java.fixable && c.java.current !== c.java.expected) || (c.bedrock && c.bedrock.fixable && c.bedrock.current !== c.bedrock.expected))
+          ? el('button', { class: 'btn btn-primary', type: 'button', onclick: () => shFix(s) }, 'Fix it (restarts the server)')
+          : null,
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = null; renderProtection(); } }, 'Close')
+      )
+    );
+  }
+
+  async function shBulk(kind) {
+    const list = shFilteredServers().filter((s) => s.status !== 'off' && !s.suspended);
+    if (!list.length) return toast('No protected servers in this list');
+    if (kind === 'fix') {
+      const bad = list.filter((s) => s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok && s.profile.lastCheck.fixable !== false);
+      if (!bad.length) return toast('Nothing to fix: run “Check all” first');
+      if (!confirm(`Fix ${bad.length} server(s) whose config doesn't match DreamGate?\n\nEach changed file is backed up as .dn-backup, and running servers restart.`)) return;
+      for (const [i, s] of bad.entries()) {
+        SH.bulk = `Fixing ${i + 1} / ${bad.length}: ${s.name}`;
+        renderProtection();
+        await wgRun(`Fixing ${s.name} (${i + 1}/${bad.length})`, 'POST', `/api/shield/servers/${s.id}/fix`, { restart: true });
+      }
+    } else {
+      for (const [i, s] of list.entries()) {
+        SH.bulk = `Checking ${i + 1} / ${list.length}: ${s.name}`;
+        renderProtection();
+        await shCheck(s, true);
+      }
+    }
+    SH.bulk = null;
+    await loadProtection();
+  }
+
+  function shFilteredServers() {
+    const q = SH.q.trim().toLowerCase();
+    return SH.data.servers.filter(
+      (s) =>
+        (!q || s.name.toLowerCase().includes(q) || s.ports.some((p) => String(p).includes(q))) &&
+        (!SH.nodeFilter || String(s.node) === SH.nodeFilter) &&
+        (!SH.statusFilter || (SH.statusFilter === 'attention' ? s.needsSync || (s.profile && s.profile.lastCheck && !s.profile.lastCheck.ok) : s.status === SH.statusFilter))
+    );
+  }
+
+  function shServers() {
+    const d = SH.data;
+    const search = el('input', { type: 'search', placeholder: 'Search name or port…', value: SH.q, 'aria-label': 'Search servers' });
+    search.addEventListener('input', () => {
+      SH.q = search.value;
+      const pos = search.selectionStart;
+      renderProtection();
+      const again = $('#shield input[type=search]');
+      if (again) {
+        again.focus();
+        again.setSelectionRange(pos, pos);
+      }
+    });
+    const nodeSel = el('select', { 'aria-label': 'Node', onchange: (e) => { SH.nodeFilter = e.target.value; renderProtection(); } }, el('option', { value: '' }, 'All nodes'), d.nodes.map((n) => el('option', { value: String(n.id), selected: SH.nodeFilter === String(n.id) }, n.name)));
+    const stSel = el(
+      'select',
+      { 'aria-label': 'Status', onchange: (e) => { SH.statusFilter = e.target.value; renderProtection(); } },
+      [['', 'Any status'], ['protected', 'Protected'], ['partial', 'Partly protected'], ['off', 'Not protected'], ['attention', 'Needs attention']].map(([v, l]) => el('option', { value: v, selected: SH.statusFilter === v }, l))
+    );
+    const list = shFilteredServers();
+    const rows = [];
+    for (const s of list) {
+      const e = s.effective;
+      const lc = s.profile && s.profile.lastCheck;
+      const own = s.profile && s.profile.mode === 'own';
+      const ovJ = s.profile && s.profile.javaRealIp !== null && s.profile.javaRealIp !== undefined;
+      const ovB = s.profile && s.profile.bedrockRealIp !== null && s.profile.bedrockRealIp !== undefined;
+      rows.push(
+        el(
+          'tr',
+          {},
+          el('td', {}, el('div', { style: 'font-weight:600' }, s.name, s.suspended ? el('span', { class: 'chip bad', style: 'margin-left:8px' }, 'suspended') : null), el('div', { class: 'muted small' }, s.nodeName)),
+          el('td', { class: 'mono' }, s.ports.join(', ') || '—', s.aliases.length ? el('div', { class: 'muted small' }, `shown as ${s.aliases.join(', ')}`) : null),
+          el(
+            'td',
+            {},
+            el('span', { class: `pill ${s.status === 'protected' ? (s.needsSync ? 'failed' : 'success') : s.status === 'partial' ? 'running' : ''}` }, s.needsSync ? 'sync needed' : s.status === 'protected' ? 'protected' : s.status === 'partial' ? 'partly' : 'not protected'),
+            e ? el('div', { class: 'muted small', style: 'margin-top:6px' }, own ? 'on its own via ' : 'by its node via ', el('b', {}, s.gateway ? s.gateway.name : '?')) : null
+          ),
+          el(
+            'td',
+            {},
+            e
+              ? el(
+                  'div',
+                  { class: 'chips', style: 'margin-top:0' },
+                  el('span', { class: `chip${e.javaRealIp ? ' main' : ''}`, title: ovJ ? 'Set for this server' : 'From the node' }, `Java IP ${e.javaRealIp ? 'on' : 'off'}${ovJ && !own ? ' *' : ''}`),
+                  e.udp ? el('span', { class: `chip${e.bedrockRealIp ? ' main' : ''}`, title: ovB ? 'Set for this server' : 'From the node' }, `Bedrock IP ${e.bedrockRealIp ? 'on' : 'off'}${ovB && !own ? ' *' : ''}`) : null
+                )
+              : el('span', { class: 'muted small' }, '—')
+          ),
+          el('td', {}, !lc ? el('span', { class: 'muted small' }, 'not checked') : lc.ok ? el('span', { class: 'chip main' }, '✓ matches') : el('span', { class: 'chip bad', title: (lc.problems || []).join(' ') }, '⚠ mismatch')),
+          el(
+            'td',
+            { class: 'actions' },
+            s.needsSync ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun(`Syncing ${s.name}`, 'POST', `/api/shield/servers/${s.id}/sync`) }, 'Sync') : null,
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: !d.settings.clientKey || s.suspended, title: d.settings.clientKey ? 'Read its config and compare with DreamGate' : 'Add a Client API key under Connections', onclick: () => shCheck(s) }, 'Check config'),
+            el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { SH.open = `srv:${s.id}`; renderProtection(); } }, 'Settings')
+          )
+        )
+      );
+      if (SH.open === `srv:${s.id}`) {
+        if (!SH.forms[SH.open]) SH.forms[SH.open] = serverForm(s);
+        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '6' }, SH.forms[SH.open])));
+      } else if (SH.open === `check:${s.id}`) {
+        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '6' }, checkPanel(s))));
+      }
+    }
+    return [
+      el(
+        'div',
+        { class: 'card glass' },
+        el(
+          'div',
+          { class: 'sh-bar' },
+          search,
+          nodeSel,
+          stSel,
+          el('span', { class: 'sh-spacer' }),
+          SH.bulk ? el('span', { class: 'muted small' }, el('span', { class: 'dot live', style: 'margin-right:8px' }), SH.bulk) : null,
+          el('button', { class: 'btn btn-ghost btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, onclick: () => shBulk('check') }, 'Check all configs'),
+          el('button', { class: 'btn btn-outline btn-sm', type: 'button', disabled: Boolean(SH.bulk) || !d.settings.clientKey, onclick: () => shBulk('fix') }, 'Fix all mismatches')
+        ),
+        list.length
+          ? el(
+              'table',
+              { class: 'nodes' },
+              el('thead', {}, el('tr', {}, el('th', {}, 'Server'), el('th', {}, 'Ports'), el('th', {}, 'Protection'), el('th', {}, 'Real IP'), el('th', {}, 'Config'), el('th', {}))),
+              el('tbody', {}, rows)
+            )
+          : el('p', { class: 'muted', style: 'margin-top:16px' }, 'No servers match.'),
+        el('p', { class: 'muted small', style: 'margin-top:12px' }, '* set for this server, different from its node.')
+      ),
+    ];
+  }
+
+  // ---- connections ----
+  function connForm() {
+    const s = SH.data.settings;
+    const f = el(
+      'form',
+      { class: 'card glass sh-open', novalidate: true },
+      el('div', { class: 'card-title' }, 'Pterodactyl panel'),
+      el('p', { class: 'muted small' }, 'Protection reads your nodes, servers and allocations from the panel. Keys are stored encrypted and only the last 4 characters are ever shown.'),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Panel address', wgInput('pteroUrl', { value: s.pteroUrl || 'https://panel.dreamnodes.cloud' })),
+        wgField('Application API key', wgPwInput('appKey'), s.appKey ? `Saved (${s.appKey}). Leave empty to keep it.` : 'Admin → Application API → Create. Read & Write on Nodes, Allocations, Servers.'),
+        wgField('Client API key (root admin)', wgPwInput('clientKey'), s.clientKey ? `Saved (${s.clientKey}). Leave empty to keep it.` : 'Account → API Credentials, on a root admin. Needed to check and fix server configs.')
+      ),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, s.appKey ? 'Save & test' : 'Connect'), s.checkedAt ? el('span', { class: 'muted small' }, `Last checked ${new Date(s.checkedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`) : null)
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await wgRun('Connecting to Pterodactyl', 'PUT', '/api/shield/connection', wgFormValues(f));
+      if (r && r.ok) {
+        SH.forms = {};
+        SH.tab = 'overview';
+        await loadProtection();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function panelSshForm() {
+    const s = SH.data.settings;
+    const f = el(
+      'form',
+      { class: 'card glass sh-open', novalidate: true },
+      el('div', { class: 'card-title' }, 'Panel server (for IP aliases)'),
+      el('p', { class: 'muted small' }, 'Pterodactyl’s API can’t change an allocation’s IP alias, so Protection sets it directly on the machine running the panel. With this, customers see the gateway’s address instead of the node’s real IP. The root password is used once to install a key.'),
+      s.panelSsh ? el('p', {}, 'Connected: ', el('b', { class: 'mono' }, `root@${s.panelSsh.host}`), ` · ${s.panelSsh.dir}`) : null,
+      el(
+        'div',
+        { class: 'row row-4' },
+        wgField('Server IP', wgInput('host', { value: s.panelSsh ? s.panelSsh.host : '' })),
+        wgField('SSH port', wgInput('sshPort', { value: s.panelSsh ? String(s.panelSsh.sshPort) : '22', inputmode: 'numeric' })),
+        wgField('Root password', wgPwInput('password')),
+        wgField('Panel folder', wgInput('dir', { value: s.panelSsh ? s.panelSsh.dir : '/var/www/pterodactyl' }))
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, s.panelSsh ? 'Change' : 'Connect'),
+        s.panelSsh ? el('button', { class: 'btn btn-danger', type: 'button', onclick: () => confirm('Remove the panel server login? IP aliases stop being set automatically.') && shRun('Removing panel server login', 'DELETE', '/api/shield/panel-ssh') }, 'Remove') : null
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await wgRun('Connecting to the panel server', 'POST', '/api/shield/panel-ssh', wgFormValues(f));
+      if (r && r.ok) {
+        SH.forms = {};
+        await loadProtection();
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function shConnections() {
+    if (!SH.forms.conn) SH.forms.conn = connForm();
+    const out = [SH.forms.conn];
+    if (SH.data.connected) {
+      if (!SH.forms.panel) SH.forms.panel = panelSshForm();
+      out.push(SH.forms.panel);
+    } else {
+      out.unshift(
+        el(
+          'div',
+          { class: 'card glass' },
+          el('div', { class: 'card-title' }, 'How Protection works'),
+          el(
+            'ol',
+            { class: 'sh-howto' },
+            el('li', {}, el('b', {}, 'Connect Pterodactyl'), ' below, so the panel knows your nodes and servers.'),
+            el('li', {}, el('b', {}, 'Protect a node'), ' in one click: its whole port range goes through a DreamGate gateway, with the firewall locked to the gateway if you want.'),
+            el('li', {}, el('b', {}, 'Tune single servers'), ': real IP on or off, Bedrock real IP, or protection for just one server. “Check config” reads the server’s files and fixes them to match.'),
+            el('li', {}, el('b', {}, 'Move'), ' a node or server to another gateway any time: the new route comes up before the old one goes.')
+          )
+        )
+      );
+    }
+    out.push(
+      el(
+        'div',
+        { class: 'card glass' },
+        el('div', { class: 'card-title' }, 'Gateways'),
+        SH.data.gateways.length
+          ? el('div', { class: 'chips' }, SH.data.gateways.map((g) => el('span', { class: 'chip main' }, `${g.name} · ${g.ip}`)))
+          : el('p', { class: 'muted' }, 'None yet.'),
+        el('p', { class: 'muted small', style: 'margin-top:10px' }, 'Gateways are the DDoS-protected VPSes running DreamGate. Add or update them on the ', el('a', { href: '#/gateway' }, 'DreamGate page'), '.')
+      )
+    );
+    return out;
+  }
+
+  $('#sh-refresh') &&
+    $('#sh-refresh').addEventListener('click', () => {
+      SH.forms = {};
+      SH.checks = {};
+      loadProtection();
+    });
+  $('#sh-verify') &&
+    $('#sh-verify').addEventListener('click', async () => {
+      const r = await wgRun('Checking every gateway against the saved protection', 'POST', '/api/shield/verify');
+      if (r && r.ok) await loadProtection();
+    });
+
   // Setup guide (owner only: the HTML comes from /api/guide, which needs the login)
   // ---------------------------------------------------------------------------
   let guideLoaded = false;

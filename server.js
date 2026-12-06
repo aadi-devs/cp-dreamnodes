@@ -15,6 +15,7 @@ const wg = require('./lib/wireguard');
 const dg = require('./lib/dreamgate');
 const guide = require('./lib/guide');
 const finance = require('./lib/finance');
+const shield = require('./lib/shield');
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -400,6 +401,30 @@ app.delete('/api/dg/gateways/:id/routes', wgAction((req, log) => dg.deleteRoute(
 app.post('/api/dg/gateways/:id/update', wgAction((req, log) => dg.updateGateway(store, req.params.id, log)));
 app.post('/api/dg/gateways/:id/restart', wgAction((req, log) => dg.restartGateway(store, req.params.id, log)));
 app.put('/api/dg/gateways/:id/settings', wgAction((req, log) => dg.updateSettings(store, req.params.id, req.body || {}, log)));
+
+// ---- Protection (one-click DDoS protection for Pterodactyl nodes and servers, via DreamGate) ----
+app.get(
+  '/api/shield',
+  wrap(async (_req, res) => {
+    try {
+      res.json(await shield.overview(store));
+    } catch (e) {
+      if (e instanceof wg.UserError) return res.status(400).json({ error: e.message });
+      throw e;
+    }
+  })
+);
+app.put('/api/shield/connection', wgAction((req, log) => shield.saveConnection(store, req.body || {}, log)));
+app.post('/api/shield/panel-ssh', wgAction((req, log) => shield.savePanelSsh(store, req.body || {}, log)));
+app.delete('/api/shield/panel-ssh', wgAction((_req, log) => shield.removePanelSsh(store, log)));
+app.post('/api/shield/verify', wgAction((_req, log) => shield.verify(store, log)));
+app.post('/api/shield/nodes/:id/ssh', wgAction((req, log) => shield.setNodeSsh(store, req.params.id, req.body || {}, log)));
+app.post('/api/shield/nodes/:id/protect', wgAction((req, log) => shield.protectNode(store, req.params.id, req.body || {}, log)));
+app.delete('/api/shield/nodes/:id/protect', wgAction((req, log) => shield.unprotectNode(store, req.params.id, log)));
+app.put('/api/shield/servers/:id', wgAction((req, log) => shield.saveServer(store, req.params.id, req.body || {}, log)));
+app.post('/api/shield/servers/:id/sync', wgAction((req, log) => shield.syncServer(store, req.params.id, log)));
+app.get('/api/shield/servers/:id/check', wgAction((req, log) => shield.checkServer(store, req.params.id, log)));
+app.post('/api/shield/servers/:id/fix', wgAction((req, log) => shield.fixServer(store, req.params.id, req.body || {}, log)));
 
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Not found' }));
 

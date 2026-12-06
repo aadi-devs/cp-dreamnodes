@@ -1,0 +1,309 @@
+'use strict';
+// node test/shield.test.js — Protection end to end against a fake Pterodactyl panel and fake
+// gateways (DreamGate's own route validation, no SSH), plus the config editors and the
+// firewall script.
+process.env.ENCRYPTION_KEY = 'test-key-for-shield-tests';
+const assert = require('assert');
+const http = require('http');
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const cfg = require('../lib/shield-config');
+const dg = require('../lib/dreamgate');
+const shield = require('../lib/shield');
+const { validateRoute } = require('../dreamgate/lib/admin');
+const { routeKey } = require('../dreamgate/lib/routes');
+
+let n = 0;
+const ok = (name, c) => {
+  assert.ok(c, name);
+  n++;
+  console.log('  ok ', name);
+};
+
+// ---------------- in-memory store ----------------
+const mem = {};
+const store = {
+  kvGet: async (ns, id) => (mem[ns] || {})[id] || null,
+  kvList: async (ns) => Object.values(mem[ns] || {}),
+  kvPut: async (ns, id, v) => {
+    (mem[ns] = mem[ns] || {})[id] = JSON.parse(JSON.stringify(v));
+  },
+  kvDelete: async (ns, id) => {
+    delete (mem[ns] || {})[id];
+  },
+};
+
+// ---------------- fake gateways (route tables, validated like DreamGate does) ----------------
+const gwRoutes = { gwA: [], gwB: [] };
+dg.saveRoute = async (_s, id, body) => {
+  const { errors, route } = validateRoute(body);
+  if (Object.keys(errors).length) throw new Error(`invalid route: ${JSON.stringify(errors)}`);
+  gwRoutes[id] = gwRoutes[id].filter((r) => routeKey(r) !== routeKey(route)).concat(route);
+  return { route };
+};
+dg.deleteRoute = async (_s, id, q) => {
+  const before = gwRoutes[id].length;
+  gwRoutes[id] = gwRoutes[id].filter((r) => routeKey(r) !== routeKey(q));
+  if (before === gwRoutes[id].length) throw new Error('That route is already gone — refresh the page.');
+  return { ok: true };
+};
+dg.listRoutes = async (_s, id) => gwRoutes[id];
+const routeOn = (id, port) => gwRoutes[id].find((r) => String(r.port) === String(port));
+
+// ---------------- fake Pterodactyl ----------------
+const PAPER_GLOBAL = `_version: 29
+proxies:
+  bungee-cord:
+    online-mode: true
+  proxy-protocol: false
+  velocity:
+    enabled: false
+    online-mode: true
+    secret: ''
+scoreboards:
+  save-empty-scoreboard-teams: true
+`;
+const BACKEND_GLOBAL = PAPER_GLOBAL.replace('enabled: false', 'enabled: true');
+const VELOCITY_TOML = `config-version = "2.7"
+bind = "0.0.0.0:25565"
+[advanced]
+compression-threshold = 256
+haproxy-protocol = false
+tcp-fast-open = false
+`;
+const GEYSER_OLD = `bedrock:
+  address: 0.0.0.0
+  port: 25581
+  clone-remote-port: false
+  # Whether to enable PROXY protocol or not for clients.
+  enable-proxy-protocol: false
+  # A list of allowed PROXY protocol speaking proxy IP addresses/subnets.
+  #proxy-protocol-whitelisted-ips: [ "127.0.0.1", "172.18.0.0/16" ]
+remote:
+  address: auto
+`;
+const files = {
+  // server 1: Paper with Geyser (old config) — players join directly
+  srv1: { '/': ['config/', 'plugins/', 'server.properties', 'spigot.yml'], '/config': ['paper-global.yml'], '/plugins': ['Geyser-Spigot/', 'Geyser-Spigot.jar'], '/config/paper-global.yml': PAPER_GLOBAL, '/spigot.yml': 'settings:\n  bungeecord: false\n', '/plugins/Geyser-Spigot/config.yml': GEYSER_OLD },
+  // server 2: Velocity
+  srv2: { '/': ['velocity.toml', 'plugins/'], '/plugins': [], '/velocity.toml': VELOCITY_TOML },
+  // server 3: Paper backend behind that Velocity (modern forwarding on)
+  srv3: { '/': ['config/', 'spigot.yml'], '/config': ['paper-global.yml'], '/config/paper-global.yml': BACKEND_GLOBAL, '/spigot.yml': 'settings:\n  bungeecord: false\n' },
+};
+const writes = [];
+const power = [];
+const servers = [
+  { id: 1, identifier: 'srv1', name: 'Survival', node: 1, allocations: [{ id: 101, ip: '0.0.0.0', port: 25581 }] },
+  { id: 2, identifier: 'srv2', name: 'Network Proxy', node: 1, allocations: [{ id: 102, ip: '0.0.0.0', port: 25600 }] },
+  { id: 3, identifier: 'srv3', name: 'Lobby backend', node: 1, allocations: [{ id: 103, ip: '0.0.0.0', port: 25601 }] },
+  { id: 4, identifier: 'srv4', name: 'Odd port', node: 1, allocations: [{ id: 104, ip: '0.0.0.0', port: 45000 }] },
+  { id: 5, identifier: 'srv5', name: 'Advika SMP', node: 2, allocations: [{ id: 201, ip: '0.0.0.0', port: 26000 }, { id: 202, ip: '0.0.0.0', port: 26001 }] },
+];
+const APP = 'ptla_' + 'a'.repeat(43);
+const CLIENT = 'ptlc_' + 'c'.repeat(43);
+const list = (items, per = 100, page = 1) => ({
+  object: 'list',
+  data: items.slice((page - 1) * per, page * per).map((a) => ({ attributes: a })),
+  meta: { pagination: { total: items.length, count: items.length, per_page: per, current_page: page, total_pages: Math.max(1, Math.ceil(items.length / per)) } },
+});
+const srvAttr = (s) => ({ ...s, uuid: `uuid-${s.id}`, user: 1, suspended: false, allocation: s.allocations[0].id, relationships: { allocations: { data: s.allocations.map((a) => ({ attributes: { ...a, alias: null } })) } } });
+
+const fake = http.createServer((req, res) => {
+  const u = new URL(req.url, 'http://x');
+  const auth = req.headers.authorization || '';
+  const json = (code, o) => {
+    res.writeHead(code, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(o));
+  };
+  let body = '';
+  req.on('data', (d) => (body += d));
+  req.on('end', () => {
+    const page = Number(u.searchParams.get('page')) || 1;
+    const per = Number(u.searchParams.get('per_page')) || 50;
+    if (u.pathname.startsWith('/api/application/')) {
+      if (auth !== `Bearer ${APP}`) return json(401, { errors: [{ code: 'AuthenticationException' }] });
+      if (u.pathname === '/api/application/nodes') return json(200, list([{ id: 1, uuid: 'n1', name: 'Google Node', fqdn: 'mt1.dreamnodes.cloud' }, { id: 2, uuid: 'n2', name: 'Advika', fqdn: 'adv.dreamnodes.cloud' }], per, page));
+      if (u.pathname === '/api/application/servers') return json(200, list(servers.map(srvAttr), per, page));
+      return json(404, { errors: [{ code: 'NotFound' }] });
+    }
+    if (u.pathname.startsWith('/api/client')) {
+      if (auth !== `Bearer ${CLIENT}`) return json(401, { errors: [{ code: 'AuthenticationException' }] });
+      if (u.pathname === '/api/client/account') return json(200, { attributes: { username: 'aditya', admin: true } });
+      const m = u.pathname.match(/^\/api\/client\/servers\/(\w+)\/(.+)$/);
+      if (!m) return json(404, {});
+      const fsx = files[m[1]] || { '/': [] };
+      if (m[2] === 'files/list') {
+        const dir = u.searchParams.get('directory');
+        return json(200, { data: (fsx[dir] || []).map((name) => ({ attributes: { name: name.replace(/\/$/, ''), is_file: !name.endsWith('/') } })) });
+      }
+      if (m[2] === 'files/contents') {
+        const f = u.searchParams.get('file');
+        if (fsx[f] == null) return json(404, {});
+        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        return res.end(fsx[f]);
+      }
+      if (m[2] === 'files/write') {
+        fsx[u.searchParams.get('file')] = body;
+        writes.push(`${m[1]}${u.searchParams.get('file')}`);
+        res.writeHead(204);
+        return res.end();
+      }
+      if (m[2] === 'resources') return json(200, { attributes: { current_state: 'running' } });
+      if (m[2] === 'power') {
+        power.push(`${m[1]}:${JSON.parse(body).signal}`);
+        res.writeHead(204);
+        return res.end();
+      }
+    }
+    json(404, {});
+  });
+});
+
+(async () => {
+  // ================= config editors (pure) =================
+  ok('yaml: reads proxies.proxy-protocol', cfg.yamlBool(PAPER_GLOBAL, ['proxies', 'proxy-protocol']) === false);
+  ok('yaml: does not confuse proxies.velocity.online-mode with bungee-cord.online-mode', cfg.yamlBool(BACKEND_GLOBAL, ['proxies', 'velocity', 'enabled']) === true);
+  const set = cfg.yamlSet(PAPER_GLOBAL, ['proxies', 'proxy-protocol'], 'true');
+  ok('yaml: sets only that value, file otherwise identical', set === PAPER_GLOBAL.replace('  proxy-protocol: false', '  proxy-protocol: true'));
+  ok('yaml: missing key → null (never inserts blindly)', cfg.yamlSet('a: 1\n', ['proxies', 'proxy-protocol'], 'true') === null);
+  ok('toml: velocity haproxy-protocol read/set', cfg.tomlBool(VELOCITY_TOML, 'haproxy-protocol') === false && cfg.tomlBool(cfg.tomlSetBool(VELOCITY_TOML, 'haproxy-protocol', true), 'haproxy-protocol') === true);
+  const gOn = cfg.geyserSet(GEYSER_OLD, true, ['2.27.157.201']);
+  const gr = cfg.geyserRead(gOn);
+  ok('geyser (old config): enables PROXY and uncomments the whitelist with the shield IP', gr.format === 'old' && gr.enabled === true && gr.whitelist.join() === '2.27.157.201');
+  ok('geyser (old config): comments kept', /# Whether to enable PROXY protocol/.test(gOn));
+  const GEYSER_NEW = 'advanced:\n  bedrock:\n    use-haproxy-protocol: false\n    haproxy-protocol-whitelisted-ips:\n      - 127.0.0.1\n';
+  const gNew = cfg.geyserRead(cfg.geyserSet(GEYSER_NEW, true, ['2.27.157.201']));
+  ok('geyser (new config): switches on and replaces the block list', gNew.format === 'new' && gNew.enabled && gNew.whitelist.join() === '2.27.157.201');
+  ok('geyser: unknown config is never edited', cfg.geyserSet('foo: bar\n', true, ['1.2.3.4']) === null);
+  ok('role: Paper with velocity forwarding is a backend', cfg.guessRole('paper', { main: BACKEND_GLOBAL }) === 'backend-local');
+  ok('role: velocity.toml → velocity', cfg.guessRole('velocity', {}) === 'velocity');
+  ok('backend behind local Velocity never expects a PROXY header', cfg.expectedJava('backend-local', true) === false);
+
+  // ================= pure planning =================
+  const node = { pteroId: 1, name: 'Google Node', protected: true, gatewayId: 'gwA', address: '34.131.69.55', range: '25500-40000', javaRealIp: true, udp: true, bedrockRealIp: false };
+  const r = shield.nodeRoute(node);
+  ok('node route: range, same port, any TCP, UDP, Java real IP', r.port === '25500-40000' && r.backend === '34.131.69.55' && r.mode === 'any' && r.udp && r.proxyProtocol && !r.udpProxyProtocol);
+  ok('node route passes DreamGate validation', !Object.keys(validateRoute(r).errors).length);
+  ok('server inside the range needs no extra route', shield.serverRoutes(servers[0], node, null).routes.length === 0);
+  ok('server outside the range gets an exact-port route', shield.serverRoutes(servers[3], node, null).routes.map((x) => x.port).join() === '45000');
+  const ovr = shield.serverRoutes(servers[2], node, { mode: 'inherit', javaRealIp: false });
+  ok('per-server override (real IP off) → exact-port route with real IP off', ovr.routes.length === 1 && ovr.routes[0].port === 25601 && ovr.routes[0].proxyProtocol === false && ovr.gatewayId === 'gwA');
+  ok('unprotected node + inherit → nothing', shield.effective(servers[4], null, null) === null);
+  const fwNeeds = shield.firewallNeeds(1, node, servers, { 4: { mode: 'own', gatewayId: 'gwB' } });
+  ok('firewall: node range + own-mode server port outside it, both gateways allowed', fwNeeds.ports.join() === '25500:40000,45000' && fwNeeds.gatewayIds.sort().join() === 'gwA,gwB');
+  ok('node validation rejects Wings ports and low ports', shield.validateNode({ address: '1.2.3.4', gatewayId: 'gwA', range: '2000-9000' }, { gwA: {} }).fields.range && shield.validateNode({ address: '1.2.3.4', gatewayId: 'gwA', range: '80-90' }, { gwA: {} }).fields.range);
+
+  // firewall script: valid bash, and it actually builds the right rules (dry-run with fake iptables)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dnfw-'));
+  const script = shield.firewallScript({ ports: ['25500:40000', '45000'], allow4: ['2.27.157.201'] });
+  fs.writeFileSync(path.join(dir, 'fw.sh'), script, { mode: 0o700 });
+  execFileSync('bash', ['-n', path.join(dir, 'fw.sh')]);
+  ok('firewall script is valid bash', true);
+  const fakeIpt = `#!/bin/bash\necho "$0 $*" >> ${dir}/calls\nif [ "$2" = "-S" ]; then exit 0; fi\nexit 0\n`;
+  for (const b of ['iptables', 'ip6tables']) fs.writeFileSync(path.join(dir, b), fakeIpt, { mode: 0o755 });
+  fs.writeFileSync(path.join(dir, 'ip'), '#!/bin/bash\necho "2: eth0    inet 34.131.69.55/32 scope global eth0"\n', { mode: 0o755 });
+  const out = execFileSync('bash', [path.join(dir, 'fw.sh')], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).toString();
+  const calls = fs.readFileSync(path.join(dir, 'calls'), 'utf8');
+  ok('firewall: shield IP and the node itself are allowed', /DN-SHIELD -s 2\.27\.157\.201 -j RETURN/.test(calls) && /DN-SHIELD -s 34\.131\.69\.55 -j RETURN/.test(calls) && /DN-SHIELD -s 172\.16\.0\.0\/12 -j RETURN/.test(calls));
+  ok('firewall: everything else dropped', /-A DN-SHIELD -j DROP/.test(calls));
+  ok('firewall: hooks INPUT and Docker (DNAT) for TCP and UDP on each port spec', /-I DOCKER-USER -p udp -m conntrack --ctstate DNAT --ctdir ORIGINAL --ctorigdstport 25500:40000 -j DN-SHIELD/.test(calls) && /-I INPUT -p tcp -m conntrack --ctdir ORIGINAL --ctorigdstport 45000 -j DN-SHIELD/.test(calls));
+  ok('firewall: reports success', /DN_FW_OK/.test(out));
+  const rm = execFileSync('bash', [path.join(dir, 'fw.sh'), 'remove'], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } }).toString();
+  ok('firewall: remove mode adds no rules', /DN_FW_REMOVED/.test(rm));
+  fs.rmSync(dir, { recursive: true, force: true });
+
+  // ================= end to end with the fake panel =================
+  await new Promise((r2) => fake.listen(0, '127.0.0.1', r2));
+  const url = `http://127.0.0.1:${fake.address().port}`;
+  // two gateways registered in the panel
+  await store.kvPut('dg_gateways', 'gwA', { id: 'gwA', name: 'mt1', host: '2.27.157.201', sshPort: 22 });
+  await store.kvPut('dg_gateways', 'gwB', { id: 'gwB', name: 'mt2', host: '5.5.5.5', sshPort: 22 });
+  const logs = [];
+  const log = (l) => logs.push(l);
+
+  let threw = null;
+  try {
+    await shield.saveConnection(store, { pteroUrl: url, appKey: 'ptla_' + 'x'.repeat(43) }, log);
+  } catch (e) {
+    threw = e;
+  }
+  ok('wrong Application key → clear error, nothing saved', threw && /rejected \(401\)/.test(threw.message) && !(await store.kvGet('sh_meta', 'settings')));
+  const conn = await shield.saveConnection(store, { pteroUrl: url, appKey: APP, clientKey: CLIENT }, log);
+  ok('connection saved; keys shown only as last 4 chars', conn.appKey === '…aaaa' && conn.clientKey === '…cccc' && logs.some((l) => /2 node\(s\), 5 server\(s\)/.test(l)));
+
+  let ov = await shield.overview(store);
+  ok('overview lists nodes, servers and gateways', ov.nodes.length === 2 && ov.servers.length === 5 && ov.gateways.length === 2 && ov.servers.every((s) => s.status === 'off'));
+
+  // protect node 1 through mt1
+  await shield.protectNode(store, 1, { address: '34.131.69.55', range: '25500-40000', gatewayId: 'gwA', javaRealIp: true, udp: true, bedrockRealIp: false }, log);
+  ok('protect node: one range route on mt1', gwRoutes.gwA.length === 2 && routeOn('gwA', '25500-40000') && routeOn('gwA', '25500-40000').proxyProtocol === true);
+  ok('protect node: the server outside the range got its own exact-port route', routeOn('gwA', 45000) && routeOn('gwA', 45000).backend === '34.131.69.55');
+  ov = await shield.overview(store);
+  const sv = (id) => ov.servers.find((s) => s.id === id);
+  ok('servers on the node now show protected', [1, 2, 3, 4].every((id) => sv(id).status === 'protected') && sv(5).status === 'off');
+  ok('node shows in sync', !ov.nodes.find((x) => x.id === 1).needsApply);
+
+  // per-server: the Velocity backend must not get a PROXY header → real IP off for it
+  await shield.saveServer(store, 3, { mode: 'inherit', javaRealIp: false }, log);
+  ok('per-server real IP off → exact-port route with real IP off beats the range', routeOn('gwA', 25601) && routeOn('gwA', 25601).proxyProtocol === false);
+
+  // config check + fix through the Client API
+  let rep = await shield.checkServer(store, 1);
+  ok('check: Paper detected, mismatch found (route sends real IP, server false)', rep.software === 'paper' && rep.role === 'direct' && !rep.ok && rep.java.current === false && rep.java.expected === true);
+  const fix = await shield.fixServer(store, 1, { restart: true }, log);
+  ok('fix: proxy-protocol set to true, backup written, server restarted', fix.changed.some((c) => /proxy-protocol → true/.test(c)) && writes.includes('srv1/config/paper-global.yml.dn-backup') && power.includes('srv1:restart'));
+  ok('fix: rest of paper-global.yml untouched', files.srv1['/config/paper-global.yml'] === PAPER_GLOBAL.replace('proxy-protocol: false', 'proxy-protocol: true'));
+  rep = await shield.checkServer(store, 1);
+  ok('check after fix: OK', rep.ok);
+  rep = await shield.checkServer(store, 2);
+  ok('check: Velocity detected, haproxy-protocol must be true', rep.software === 'velocity' && rep.java.expected === true && !rep.ok);
+  await shield.fixServer(store, 2, {}, log);
+  ok('fix: velocity.toml haproxy-protocol = true', /haproxy-protocol = true/.test(files.srv2['/velocity.toml']));
+  rep = await shield.checkServer(store, 3);
+  ok('check: backend behind Velocity guessed and OK with proxy-protocol false', rep.role === 'backend-local' && rep.ok);
+
+  // Bedrock real IP for the Survival server only
+  await shield.saveServer(store, 1, { mode: 'inherit', bedrockRealIp: true }, log);
+  ok('Bedrock real IP for one server → its own UDP route with Bedrock PROXY', routeOn('gwA', 25581) && routeOn('gwA', 25581).udpProxyProtocol === true && routeOn('gwA', 25581).proxyProtocol === true);
+  rep = await shield.checkServer(store, 1);
+  ok('check: Geyser does not trust the shield yet', !rep.ok && rep.bedrock && rep.bedrock.expected === true);
+  await shield.fixServer(store, 1, {}, log);
+  ok('fix: Geyser whitelists the shield IP', cfg.geyserRead(files.srv1['/plugins/Geyser-Spigot/config.yml']).whitelist.join() === '2.27.157.201');
+
+  // a server on an unprotected node, protected on its own through mt2
+  await shield.saveServer(store, 5, { mode: 'own', gatewayId: 'gwB', address: '103.1.1.1' }, log);
+  ok('protect a single server: one exact-port route per allocation on mt2', routeOn('gwB', 26000) && routeOn('gwB', 26001) && gwRoutes.gwB.length === 2);
+
+  // migrate node 1 from mt1 to mt2
+  const beforeA = gwRoutes.gwA.length;
+  await shield.protectNode(store, 1, { address: '34.131.69.55', range: '25500-40000', gatewayId: 'gwB', javaRealIp: true, udp: true }, log);
+  ok('move node: range route now on mt2', routeOn('gwB', '25500-40000'));
+  ok('move node: its server routes followed to mt2', routeOn('gwB', 45000) && routeOn('gwB', 25601) && routeOn('gwB', 25581));
+  ok('move node: nothing of it left on mt1', beforeA > 0 && gwRoutes.gwA.length === 0);
+  ok('move: new route was created before the old one was removed', logs.findIndex((l) => /Removing the old route/.test(l)) > logs.findIndex((l) => /^Route on mt2/.test(l)));
+
+  // drift: someone deletes a route by hand
+  gwRoutes.gwB = gwRoutes.gwB.filter((x) => String(x.port) !== '45000');
+  const v = await shield.verify(store, log);
+  ok('verify: catches a route deleted by hand', v.problems.length === 1 && /45000 is missing on mt2/.test(v.problems[0]));
+  await shield.syncServer(store, 4, log);
+  ok('sync: re-creates the missing route', routeOn('gwB', 45000));
+  ok('verify after sync: clean', (await shield.verify(store, log)).problems.length === 0);
+
+  // unprotect node 1
+  await shield.unprotectNode(store, 1, log);
+  ok('unprotect node: its range and server routes are gone, the own-protected server stays', !routeOn('gwB', '25500-40000') && !routeOn('gwB', 45000) && routeOn('gwB', 26000));
+  ov = await shield.overview(store);
+  ok('after unprotect: node 1 servers off, Advika server still protected', [1, 2, 3, 4].every((id) => ov.servers.find((s) => s.id === id).status === 'off') && ov.servers.find((s) => s.id === 5).status === 'protected');
+  ok('activity log records each action', ov.log.length >= 8);
+
+  fake.close();
+  console.log(`\nAll ${n} protection checks passed.`);
+})().catch((e) => {
+  console.error('\nTEST FAILED:', e.stack || e.message);
+  fake.close();
+  process.exit(1);
+});
