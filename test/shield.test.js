@@ -294,10 +294,32 @@ const fake = http.createServer((req, res) => {
   ok('adopt: node now managed, in sync, nothing changed on the gateway', ov.nodes.find((x) => x.id === 1).profile.protected && !ov.nodes.find((x) => x.id === 1).needsApply && gwRoutes.gwA.length === 1);
   ok('adopt: servers now count as managed by Protection', ov.servers.find((x) => x.id === 2).managed);
 
+  // ---- IP aliases follow protection: aegis when protected, adv1 when not ----
+  const tinkered = [];
+  shield.hooks.tinker = async (_s, php) => {
+    tinkered.push(php);
+    let changed = 0;
+    for (const m of php.matchAll(/whereIn\("id", \[([\d,]+)\]\)->update\(\["ip_alias" => "([^"]+)"\]\)/g)) {
+      const ids = m[1].split(',').map(Number);
+      for (const x of servers) for (const a of x.allocations) if (ids.includes(a.id)) { a.alias = m[2]; changed++; }
+    }
+    return changed;
+  };
+  const alias = (id) => servers.find((x) => x.id === id).allocations.map((a) => a.alias).join();
+  let st0 = await store.kvGet('sh_meta', 'settings');
+  await store.kvPut('sh_meta', 'settings', { ...st0, panelSsh: { host: '9.9.9.9', port: 22, dir: '/var/www/pterodactyl' } });
+  await shield.saveAliasSettings(store, { auto: true, gateways: { gwA: 'aegis.dreamnodes.cloud', gwB: 'aegis2.dreamnodes.cloud' }, nodes: { 1: 'adv1.dreamnodes.cloud', 2: 'adv2.dreamnodes.cloud' } }, log);
+  ok('aliases: servers the gateway route reaches are shown as aegis', [1, 2, 3, 6, 7].every((id) => alias(id) === 'aegis.dreamnodes.cloud'));
+  ok('aliases: a port no route reaches is shown as the node’s normal address', alias(4) === 'adv1.dreamnodes.cloud' && alias(5) === 'adv2.dreamnodes.cloud,adv2.dreamnodes.cloud');
+  ok('aliases: unused allocations in the protected range follow too (new servers)', /where\("node_id", 1\)->whereNull\("server_id"\)->whereBetween\("port", \[25500, 40000\]\)->update\(\["ip_alias" => "aegis.dreamnodes.cloud"\]\)/.test(tinkered.at(-1)));
+  ok('aliases: overview shows no drift after the sync', (await shield.overview(store, { fresh: true })).aliasDrift === 0);
+  ok('aliases: bad names are refused', await shield.saveAliasSettings(store, { gateways: { gwA: 'not a host!' } }, log).then(() => false, (e) => /Check the highlighted/.test(e.message)));
+
   // protect node 1 through mt1
   await shield.protectNode(store, 1, { address: '34.131.69.55', range: '25500-40000', gatewayId: 'gwA', javaRealIp: true, udp: true, bedrockRealIp: false }, log);
   ok('protect node: one range route on mt1 (the adopted one, updated in place)', gwRoutes.gwA.length === 2 && routeOn('gwA', '25500-40000') && routeOn('gwA', '25500-40000').proxyProtocol === true);
   ok('protect node: the server outside the range got its own exact-port route', routeOn('gwA', 45000) && routeOn('gwA', 45000).backend === '34.131.69.55');
+  ok('aliases switch automatically: the 45000 server is now shown as aegis', alias(4) === 'aegis.dreamnodes.cloud');
   ov = await shield.overview(store);
   const sv = (id) => ov.servers.find((s) => s.id === id);
   ok('servers on the node now show protected', [1, 2, 3, 4, 6].every((id) => sv(id).status === 'protected') && sv(5).status === 'off');
@@ -333,6 +355,7 @@ const fake = http.createServer((req, res) => {
   // a server on an unprotected node, protected on its own through mt2
   await shield.saveServer(store, 5, { mode: 'own', gatewayId: 'gwB', address: '103.1.1.1' }, log);
   ok('protect a single server: one exact-port route per allocation on mt2', routeOn('gwB', 26000) && routeOn('gwB', 26001) && gwRoutes.gwB.length === 2);
+  ok('aliases: that single server switched to its gateway’s name (aegis2)', alias(5) === 'aegis2.dreamnodes.cloud,aegis2.dreamnodes.cloud');
 
   // migrate node 1 from mt1 to mt2
   const beforeA = gwRoutes.gwA.length;
@@ -340,6 +363,7 @@ const fake = http.createServer((req, res) => {
   ok('move node: range route now on mt2', routeOn('gwB', '25500-40000'));
   ok('move node: its server routes followed to mt2', routeOn('gwB', 45000) && routeOn('gwB', 25601) && routeOn('gwB', 25581));
   ok('move node: nothing of it left on mt1', beforeA > 0 && gwRoutes.gwA.length === 0);
+  ok('move node: its servers are now shown as the new gateway’s name', [1, 2, 3, 4, 6, 7].every((id) => alias(id) === 'aegis2.dreamnodes.cloud'));
   ok('move: new route was created before the old one was removed', logs.findIndex((l) => /Removing the old route/.test(l)) > logs.findIndex((l) => /^Route on mt2/.test(l)));
 
   // drift: someone deletes a route by hand
@@ -373,7 +397,7 @@ const fake = http.createServer((req, res) => {
   ok('details: route step ok, proxy-protocol step to do (false, route sends real IP)', st('7:route').status === 'ok' && st('7:pp').status === 'todo' && st('7:pp').now === 'false' && st('7:pp').need === 'true');
   ok('details: without the customer’s secret the secret step is manual', st('7:secret').status === 'manual');
   ok('details: switching proxy-protocol is “careful” and left out of Fix all', st('7:pp').careful && det.counts.fixable === 0);
-  ok('details: exact line for the customer’s velocity.toml, pointing at the shield', st('7:customer').copy === 'yogesh-bhai = "2.27.157.201:25609"');
+  ok('details: exact line for the customer’s velocity.toml, pointing at the gateway’s name', st('7:customer').copy === 'yogesh-bhai = "aegis2.dreamnodes.cloud:25609"');
   det = await shield.serverDetails(store, 7, { secret: 'CustSecret1' });
   ok('details: with the secret pasted, the secret step can be fixed', st('7:secret').status === 'todo' && st('7:secret').edit);
   await shield.applySetup(store, 7, { setup: 'network-remote', secret: 'CustSecret1', stepIds: ['7:secret'] }, log);
@@ -405,8 +429,12 @@ const fake = http.createServer((req, res) => {
   ok('unprotect node: its range and server routes are gone, the own-protected server stays', !routeOn('gwB', '25500-40000') && !routeOn('gwB', 45000) && routeOn('gwB', 26000));
   ov = await shield.overview(store);
   ok('after unprotect: node 1 servers off', [1, 2, 3, 4, 6].every((id) => ov.servers.find((s) => s.id === id).status === 'off'));
+  ok('after unprotect: aliases back to adv1, the separately protected server keeps aegis2', [1, 2, 3, 4, 6, 7].every((id) => alias(id) === 'adv1.dreamnodes.cloud') && alias(5) === 'aegis2.dreamnodes.cloud,aegis2.dreamnodes.cloud');
+  // without the alias, customers would be shown the node's own IP: that is a bypass
+  servers.find((x) => x.id === 5).allocations.forEach((a) => (a.alias = null));
+  ov = await shield.overview(store, { fresh: true });
   const adv = ov.servers.find((s) => s.id === 5);
-  ok('server shown to customers with the node’s own IP is bypassed, not protected', adv.status === 'bypassed' && /103\.1\.1\.1/.test(adv.why));
+  ok('server shown to customers with the node’s own IP is bypassed, not protected', adv.status === 'bypassed' && /103\.1\.1\.1/.test(adv.why) && ov.aliasDrift === 2);
   ok('activity log records each action', ov.log.length >= 8);
 
   fake.close();

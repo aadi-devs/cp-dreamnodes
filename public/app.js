@@ -2526,6 +2526,7 @@
   function shAttention() {
     const d = SH.data;
     const out = [];
+    if (d.aliasDrift) out.push({ kind: 'alias', text: `${d.aliasDrift} allocation(s) show customers the wrong address (should be the gateway’s name when protected, the node’s when not).` });
     for (const n of d.nodes) if (n.needsApply) out.push({ kind: 'node', n, text: `Node “${n.name}”: its saved protection isn’t fully applied.` });
     for (const s of d.servers) {
       if (s.needsSync) out.push({ kind: 'sync', s, text: `“${s.name}”: routes don’t match its settings (moved node or changed ports?).` });
@@ -2584,7 +2585,9 @@
                   el(
                     'td',
                     { class: 'actions' },
-                    a.kind === 'bypass'
+                    a.kind === 'alias'
+                      ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => shRun('Syncing IP aliases', 'POST', '/api/shield/aliases/sync') }, 'Sync aliases')
+                      : a.kind === 'bypass'
                       ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'servers'; SH.q = a.s.name; openDetails(a.s); } }, 'Details')
                       : a.kind === 'node'
                       ? el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => { SH.tab = 'nodes'; SH.open = `node:${a.n.id}`; renderProtection(); } }, 'Open')
@@ -2630,7 +2633,6 @@
   // ---- nodes ----
   function nodeForm(n) {
     const p = n.profile || {};
-    const panelSsh = Boolean(SH.data.settings.panelSsh);
     const f = el(
       'form',
       { class: 'inline-form sh-open', novalidate: true },
@@ -2649,7 +2651,6 @@
         shToggle('udp', p.udp !== false, 'Forward UDP', 'Bedrock (Geyser) and Simple Voice Chat.'),
         shToggle('bedrockRealIp', Boolean(p.bedrockRealIp), 'Bedrock real player IP', 'Every Geyser in the range must trust the shield. Usually better per server.'),
         shToggle('anyTcp', p.anyTcp !== false, 'Any TCP too', 'Web maps, Votifier and plugin ports pass through as plain TCP.'),
-        shToggle('aliases', p.aliases !== false, 'Show the shield IP in Pterodactyl', panelSsh ? 'Sets the allocations’ IP alias, so customers see the gateway address.' : 'Needs the panel server’s SSH login (Connections tab). Skipped until then.'),
         shToggle('firewall', Boolean(p.firewall), 'Lock the node’s firewall', p.ssh ? `Only the gateway (and private networks) can reach the range. Logged in as root@${p.ssh.host}.` : 'Blocks direct attacks on the node. Add the node’s SSH login first (button below).')
       ),
       el(
@@ -2760,7 +2761,7 @@
                   el('span', { class: `chip${p.javaRealIp ? ' main' : ''}` }, `Java IP ${p.javaRealIp ? 'on' : 'off'}`),
                   p.udp ? el('span', { class: `chip${p.bedrockRealIp ? ' main' : ''}` }, `UDP · Bedrock IP ${p.bedrockRealIp ? 'on' : 'off'}`) : el('span', { class: 'chip' }, 'no UDP'),
                   p.firewall ? el('span', { class: 'chip used' }, 'firewall locked') : el('span', { class: 'chip' }, 'firewall open'),
-                  p.aliases ? el('span', { class: 'chip' }, 'shield IP shown') : null
+                  n.gateway ? el('span', { class: 'chip' }, `shown as ${(SH.data.settings.shownAs || {})[n.gateway.id] || n.gateway.ip}`) : null
                 )
               : el('span', { class: 'muted small' }, '—')
           ),
@@ -3137,7 +3138,13 @@
       'tr',
       {},
       el('td', {}, el('div', { style: 'font-weight:600' }, s.name, s.suspended ? el('span', { class: 'chip bad', style: 'margin-left:8px' }, 'suspended') : null), el('div', { class: 'muted small' }, s.nodeName)),
-      el('td', { class: 'mono' }, s.ports.join(', ') || '—', s.aliases.length ? el('div', { class: 'muted small' }, `shown as ${s.aliases.join(', ')}`) : null),
+      el(
+        'td',
+        { class: 'mono' },
+        s.ports.join(', ') || '—',
+        s.aliases.length ? el('div', { class: 'muted small' }, `shown as ${s.aliases.join(', ')}`) : null,
+        s.aliasWant && s.aliasWant.length && s.aliasWant.join() !== s.aliases.join() ? el('div', { class: 'small', style: 'color:#fcd34d' }, `should be ${s.aliasWant.join(', ')}`) : null
+      ),
       el(
         'td',
         {},
@@ -3431,10 +3438,71 @@
     return f;
   }
 
+  function aliasForm() {
+    const d = SH.data;
+    const st = d.settings;
+    const f = el(
+      'form',
+      { class: 'card glass sh-open', novalidate: true },
+      el('div', { class: 'card-title' }, 'Addresses shown to customers'),
+      el('p', { class: 'muted small' }, 'Pterodactyl shows each allocation’s IP alias as the server address. With this on, a port that a gateway protects is shown as that gateway’s name, and a port that isn’t protected is shown as its node’s normal address. It switches by itself whenever you protect, move or unprotect something.'),
+      !st.panelSsh ? el('div', { class: 'note sh-warn' }, 'Needs the Panel server login below: Pterodactyl’s API can’t change IP aliases, so the panel sets them on that machine.') : null,
+      shToggle('auto', st.autoAlias !== false, 'Switch IP aliases automatically', 'Protected → the gateway’s name. Not protected → the node’s address.'),
+      el('div', { class: 'card-title', style: 'margin-top:14px;font-size:13px' }, 'Protected: shown as the gateway’s name'),
+      el(
+        'div',
+        { class: 'row row-2' },
+        d.gateways.map((g) =>
+          wgField(
+            `${g.name} (${g.ip})`,
+            wgInput(`gw:${g.id}`, { value: g.shownAs || '', placeholder: 'aegis.dreamnodes.cloud' }),
+            !g.shownAs
+              ? 'Empty = the gateway’s IP. A name is nicer: point it at the gateway IP in DNS (grey cloud).'
+              : g.shownOk
+                ? `✓ ${g.shownAs} points to ${g.ip}`
+                : g.shownResolves
+                  ? `✗ ${g.shownAs} points to ${g.shownResolves.join(', ')}, not ${g.ip}: fix its DNS A record`
+                  : `✗ ${g.shownAs} doesn’t resolve: add a DNS A record → ${g.ip} (grey cloud)`
+          )
+        )
+      ),
+      el('div', { class: 'card-title', style: 'margin-top:6px;font-size:13px' }, 'Not protected: shown as the node’s address'),
+      el(
+        'div',
+        { class: 'row row-2' },
+        d.nodes.map((n) => wgField(n.name, wgInput(`node:${n.id}`, { value: n.unprotectedAlias || n.unprotectedGuess || '', placeholder: n.fqdn || 'adv1.dreamnodes.cloud' }), n.unprotectedAlias ? null : n.unprotectedGuess ? 'Filled in from what this node’s servers show now. Save to use it.' : 'Empty = leave unprotected servers as they are.'))
+      ),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save & switch now'),
+        st.panelSsh ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => shRun('Syncing IP aliases', 'POST', '/api/shield/aliases/sync') }, 'Sync now') : null,
+        d.aliasDrift ? el('span', { class: 'small', style: 'color:#fcd34d' }, `${d.aliasDrift} allocation(s) show the wrong address`) : d.aliasDrift === 0 ? el('span', { class: 'muted small' }, '✓ every allocation shows the right address') : null
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const body = { auto: v.auto, gateways: {}, nodes: {} };
+      for (const [k, val] of Object.entries(v)) {
+        if (k.startsWith('gw:')) body.gateways[k.slice(3)] = val;
+        if (k.startsWith('node:')) body.nodes[k.slice(5)] = val;
+      }
+      const r = await wgRun('Saving the addresses shown to customers', 'PUT', '/api/shield/aliases', body);
+      if (r && r.ok) {
+        SH.forms = {};
+        await loadProtection(true);
+      } else if (r && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
   function shConnections() {
     if (!SH.forms.conn) SH.forms.conn = connForm();
     const out = [SH.forms.conn];
     if (SH.data.connected) {
+      if (!SH.forms.alias) SH.forms.alias = aliasForm();
+      out.push(SH.forms.alias);
       if (!SH.forms.panel) SH.forms.panel = panelSshForm();
       out.push(SH.forms.panel);
     } else {

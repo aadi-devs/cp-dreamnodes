@@ -419,6 +419,8 @@ app.get(
 app.put('/api/shield/connection', wgAction((req, log) => shield.saveConnection(store, req.body || {}, log)));
 app.post('/api/shield/panel-ssh', wgAction((req, log) => shield.savePanelSsh(store, req.body || {}, log)));
 app.delete('/api/shield/panel-ssh', wgAction((_req, log) => shield.removePanelSsh(store, log)));
+app.put('/api/shield/aliases', wgAction((req, log) => shield.saveAliasSettings(store, req.body || {}, log)));
+app.post('/api/shield/aliases/sync', wgAction((_req, log) => shield.syncAliases(store, log)));
 app.post('/api/shield/verify', wgAction((_req, log) => shield.verify(store, log)));
 app.post('/api/shield/nodes/:id/ssh', wgAction((req, log) => shield.setNodeSsh(store, req.params.id, req.body || {}, log)));
 app.post('/api/shield/nodes/:id/protect', wgAction((req, log) => shield.protectNode(store, req.params.id, req.body || {}, log)));
