@@ -11,7 +11,8 @@
     "test:dreamgate": "node dreamgate/test/run.js",
     "test:finance": "node test/finance.test.js",
     "test:shield": "node test/shield.test.js",
-    "test": "node dreamgate/test/run.js && node test/finance.test.js && node test/shield.test.js"
+    "test": "node dreamgate/test/run.js && node test/finance.test.js && node test/shield.test.js && node test/vault.test.js",
+    "test:vault": "node test/vault.test.js"
   },
   "engines": {
     "node": "22.x"

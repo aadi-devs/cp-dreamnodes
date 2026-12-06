@@ -16,6 +16,15 @@ const dg = require('./lib/dreamgate');
 const guide = require('./lib/guide');
 const finance = require('./lib/finance');
 const shield = require('./lib/shield');
+const vault = require('./lib/vault');
+const box = require('./lib/secretbox');
+
+/** A login picked on the Credentials page replaces host / user / password in the body. */
+async function withSavedLogin(body) {
+  if (!body || !body.credRef) return { body, key: null };
+  const l = await vault.resolve(store, String(body.credRef));
+  return { body: { ...body, host: l.host, sshPort: l.port, username: 'root', password: '' }, key: box.decrypt(l.key) };
+}
 
 // ---- tiny .env loader for local runs (KEY=VALUE lines) ------------------------------
 const envPath = path.join(__dirname, '.env');
@@ -223,8 +232,14 @@ app.post(
   '/api/test-connection',
   wrap(async (req, res) => {
     const errors = {};
-    const creds = parseCreds(req.body, errors);
+    const saved = await withSavedLogin(req.body || {}).catch((e) => ({ error: e.message }));
+    if (saved.error) return res.status(400).json({ error: saved.error });
+    const creds = parseCreds(saved.body, errors);
     if (Object.keys(errors).length) return res.status(400).json({ error: 'Check the highlighted fields', fields: errors });
+    if (saved.key) {
+      creds.privateKey = saved.key;
+      delete creds.password;
+    }
     try {
       res.json(await probe(creds));
     } catch (e) {
@@ -236,8 +251,16 @@ app.post(
 app.post(
   '/api/install',
   wrap(async (req, res) => {
-    const { errors, creds, config } = parseInstall(req.body || {});
+    const saved = await withSavedLogin(req.body || {}).catch((e) => ({ error: e.message }));
+    if (saved.error) return res.status(400).json({ error: saved.error });
+    const { errors, creds, config } = parseInstall(saved.body);
     if (Object.keys(errors).length) return res.status(400).json({ error: 'Check the highlighted fields', fields: errors });
+    if (saved.key) {
+      creds.privateKey = saved.key;
+      delete creds.password;
+    }
+    // the Cloudflare token saved on the Credentials page, unless one was given here
+    if (!config.cfToken && (config.panelFqdn || config.nodeFqdn)) config.cfToken = (await vault.cloudflareToken(store).catch(() => null)) || '';
 
     const running = (await store.list()).filter((j) => j.status === 'running');
     if (running.length >= MAX_PARALLEL) {
@@ -403,6 +426,22 @@ app.delete('/api/dg/gateways/:id/routes', wgAction(async (req, log) => { await d
 app.post('/api/dg/gateways/:id/update', wgAction((req, log) => dg.updateGateway(store, req.params.id, log)));
 app.post('/api/dg/gateways/:id/restart', wgAction((req, log) => dg.restartGateway(store, req.params.id, log)));
 app.put('/api/dg/gateways/:id/settings', wgAction((req, log) => dg.updateSettings(store, req.params.id, req.body || {}, log)));
+
+// ---- Credentials: every login and key in one place ----
+app.get(
+  '/api/credentials',
+  wrap(async (_req, res) => {
+    const [v, sh] = await Promise.all([vault.overview(store), shield.credentialsInfo(store)]);
+    res.json({ ...v, ...sh });
+  })
+);
+app.post('/api/credentials/servers', wgAction((req, log) => vault.addServer(store, req.body || {}, log)));
+app.post('/api/credentials/servers/test', wgAction((req, log) => vault.testServer(store, String((req.body || {}).ref || ''), log)));
+app.put('/api/credentials/servers/rename', wgAction((req) => vault.renameServer(store, String((req.body || {}).ref || ''), req.body || {})));
+app.delete('/api/credentials/servers', wgAction((req, log) => vault.removeServer(store, String(req.query.ref || ''), log)));
+app.put('/api/credentials/cloudflare', wgAction((req, log) => vault.saveCloudflare(store, req.body || {}, log)));
+app.put('/api/credentials/panel', wgAction((req, log) => shield.setPanelLogin(store, req.body || {}, log)));
+app.put('/api/credentials/nodes/:id', wgAction((req, log) => shield.setNodeLogin(store, req.params.id, req.body || {}, log)));
 
 // ---- Protection (one-click DDoS protection for Pterodactyl nodes and servers, via DreamGate) ----
 app.get(

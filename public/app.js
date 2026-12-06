@@ -64,6 +64,30 @@
     toast._t = setTimeout(() => (t.hidden = true), 2200);
   }
 
+  // ---- saved logins (Credentials page), shared by every page ----
+  let CRED = null;
+  async function loadCreds(force) {
+    if (!CRED || force) {
+      try {
+        CRED = await api('GET', '/api/credentials');
+      } catch {
+        CRED = CRED || { servers: [], nodes: [], cloudflare: null };
+      }
+    }
+    return CRED;
+  }
+  const credOf = (ref) => ((CRED && CRED.servers) || []).find((x) => x.ref === ref) || null;
+  function credSelect(name, selected, attrs = {}) {
+    const list = (CRED && CRED.servers) || [];
+    return el(
+      'select',
+      { name, ...attrs },
+      el('option', { value: '' }, list.length ? 'Pick a saved server…' : 'No saved servers: add one on the Credentials page'),
+      list.map((x) => el('option', { value: x.ref, selected: x.ref === selected }, `${x.name} · ${x.host}`))
+    );
+  }
+  const credHint = (text) => el('span', {}, text ? `${text} ` : '', 'Logins live on the ', el('a', { href: '#/credentials' }, 'Credentials page'), '.');
+
   async function copy(text) {
     try {
       await navigator.clipboard.writeText(text);
@@ -140,11 +164,18 @@
     if (view === 'job' && id) return showJob(id);
     if (view === 'history') return showHistory();
     if (view === 'protection') return showProtection();
+    if (view === 'credentials') return showCredentials();
     if (view === 'tunnels') return showTunnels();
     if (view === 'gateway') return showGateways();
     if (view === 'guide') return showGuide();
     if (view === 'finance') return showFinance();
     $('#view-deploy').hidden = false;
+    loadCreds(true).then(() => {
+      const sel = $('#deploy-server');
+      const cur = sel.value || (() => { try { return JSON.parse(localStorage.getItem(SAVE_KEY) || '{}').credRef; } catch { return ''; } })();
+      sel.replaceChildren(...credSelect('x', cur).children);
+      updateSummary();
+    });
     updateSummary();
   }
   window.addEventListener('hashchange', route);
@@ -184,7 +215,6 @@
       if (!input.name) continue;
       v[input.name] = input.type === 'checkbox' ? input.checked : input.value.trim();
     }
-    if (typeof v.password === 'string') v.password = form.elements.password.value; // keep spaces in passwords
     if (typeof v.adminPassword === 'string') v.adminPassword = form.elements.adminPassword.value;
     if (typeof v.smtpPassword === 'string') v.smtpPassword = form.elements.smtpPassword.value;
     return v;
@@ -238,12 +268,18 @@
 
   function updateSummary() {
     const v = formValues();
-    const host = v.host || '<VPS IP>';
+    const host = (credOf(v.credRef) || {}).host || '<VPS IP>';
     const ssl = v.ssl && v.panelFqdn;
     const panelUrl = `${ssl ? 'https' : 'http'}://${v.panelFqdn || host}`;
     const node = v.nodeFqdn || v.panelFqdn || host;
     $('#panel-url-hint').textContent = v.panelFqdn ? `Panel URL: ${panelUrl}` : 'Empty = panel on http://<VPS IP>';
-    $('#dns-line').hidden = !(v.cfToken && (v.panelFqdn || v.nodeFqdn));
+    const cf = Boolean(CRED && CRED.cloudflare);
+    $('#dns-line').hidden = !(cf && (v.panelFqdn || v.nodeFqdn));
+    $('#cf-status').replaceChildren(
+      cf
+        ? el('span', {}, `DNS: the Cloudflare token from Credentials (${CRED.cloudflare.token}) creates the A records for you.`)
+        : el('span', {}, 'No Cloudflare token saved: point the A record at the VPS yourself (DNS only, grey cloud), or add a token on the ', el('a', { href: '#/credentials' }, 'Credentials page'), '.')
+    );
     $('#mail-line').hidden = !v.smtpHost;
     if (v.smtpHost) $('#mail-line').textContent = `Email via ${v.smtpHost}`;
     $('#ssl-line').textContent = ssl ? `Let's Encrypt SSL for ${v.panelFqdn}${v.nodeFqdn && v.nodeFqdn !== v.panelFqdn ? ` and ${v.nodeFqdn}` : ''}` : v.panelFqdn ? `Panel over HTTP on ${v.panelFqdn}` : 'Panel over HTTP on the VPS IP';
@@ -255,7 +291,7 @@
       ['admin', v.adminUsername || 'admin'],
       ['ports', `${v.portStart || 25565}–${v.portEnd || 25600}`],
       ['location', v.locationShort || 'in-1'],
-      ['dns', v.panelFqdn || v.nodeFqdn ? (v.cfToken ? 'Cloudflare (auto)' : 'you point it') : '—'],
+      ['dns', v.panelFqdn || v.nodeFqdn ? (cf ? 'Cloudflare (auto)' : 'you point it') : '—'],
     ];
     for (const [k, val] of rows) sum.append(el('dt', {}, k), el('dd', {}, val));
   }
@@ -326,9 +362,14 @@
     const v = formValues();
     busy(btn, true, 'Connecting…');
     box.hidden = false;
-    box.replaceChildren(el('div', { class: 'probe-head' }, el('span', { class: 'dot live' }), `Connecting to ${v.host || '…'}`));
+    if (!v.credRef) {
+      busy(btn, false);
+      box.hidden = true;
+      return showFieldErrors({ credRef: 'Pick the VPS (add it on the Credentials page first)' });
+    }
+    box.replaceChildren(el('div', { class: 'probe-head' }, el('span', { class: 'dot live' }), `Connecting to ${(credOf(v.credRef) || {}).host || '…'}`));
     try {
-      const r = await api('POST', '/api/test-connection', { host: v.host, sshPort: v.sshPort, username: v.username, password: v.password });
+      const r = await api('POST', '/api/test-connection', { credRef: v.credRef });
       const head = el(
         'div',
         { class: 'probe-head' },
@@ -366,21 +407,19 @@
     clearErrors();
     const v = formValues();
     const btn = $('#install-btn');
-    if (!v.host || !v.password || !v.adminEmail) {
+    if (!v.credRef || !v.adminEmail) {
       const f = {};
-      if (!v.host) f.host = 'Required';
-      if (!v.password) f.password = 'Required';
+      if (!v.credRef) f.credRef = 'Pick the VPS (add it on the Credentials page first)';
       if (!v.adminEmail) f.adminEmail = 'Required';
       return showFieldErrors(f);
     }
-    const target = v.panelFqdn || v.host;
-    if (!confirm(`Install Pterodactyl Panel + Wings on ${v.host}?\n\nPanel: ${v.ssl && v.panelFqdn ? 'https' : 'http'}://${target}\n\nOnly run this on a fresh VPS.`)) return;
+    const vpsHost = (credOf(v.credRef) || {}).host;
+    const target = v.panelFqdn || vpsHost;
+    if (!confirm(`Install Pterodactyl Panel + Wings on ${vpsHost}?\n\nPanel: ${v.ssl && v.panelFqdn ? 'https' : 'http'}://${target}\n\nOnly run this on a fresh VPS.`)) return;
     busy(btn, true, 'Starting…');
     try {
       const r = await api('POST', '/api/install', v);
-      form.elements.password.value = '';
       form.elements.adminPassword.value = '';
-      form.elements.cfToken.value = '';
       form.elements.smtpPassword.value = '';
       $('#probe').hidden = true;
       location.hash = `#/job/${r.id}`;
@@ -500,10 +539,10 @@
         class: 'btn btn-outline',
         type: 'button',
         onclick: () => {
-          fillForm({ host: job.host, sshPort: job.sshPort, username: job.username, ...job.settings });
+          const saved = ((CRED && CRED.servers) || []).find((x) => x.host === job.host);
+          fillForm({ ...job.settings, credRef: saved ? saved.ref : '' });
           location.hash = '#/deploy';
-          setTimeout(() => form.elements.password.focus(), 50);
-          toast('Settings restored — enter the root password again');
+          toast(saved ? 'Settings restored' : `Settings restored — add ${job.host} on the Credentials page, then pick it`);
         },
       },
       'Edit & retry'
@@ -1020,6 +1059,7 @@
 
   async function showTunnels() {
     $('#view-tunnels').hidden = false;
+    await loadCreds(true);
     await loadTunnels();
   }
 
@@ -1149,7 +1189,7 @@
     const v = wgFormValues(form);
     const slot = $('.scan-slot', form);
     slot.replaceChildren(el('div', { class: 'scan muted' }, 'Scanning …'));
-    const r = await wgRun(`Scanning ${v.host || 'VPS'}`, 'POST', '/api/wg/scan', { ...v, ...extra });
+    const r = await wgRun(`Scanning ${(credOf(v.credRef) || {}).host || 'VPS'}`, 'POST', '/api/wg/scan', { ...v, ...extra });
     if (r && r.ok) slot.replaceChildren(renderScan(r.result));
     else {
       if (r && r.fields) markErrors(form, r.fields);
@@ -1165,10 +1205,10 @@
       el(
         'p',
         { class: 'muted small', style: 'margin:-8px 0 16px' },
-        'Installs WireGuard on it and turns it into the entry point for your nodes. Use a KVM VPS running Ubuntu or Debian; the root login is needed once.'
+        'Installs WireGuard on it and turns it into the entry point for your nodes. Use a KVM VPS running Ubuntu or Debian, saved on the Credentials page.'
       ),
-      el('div', { class: 'row row-3' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: '87.76.191.230' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' }))),
-      el('div', { class: 'row row-3' }, wgField('Root password', wgPwInput('password')), wgField('WireGuard port (UDP)', wgInput('listenPort', { type: 'number', value: 51820, class: 'mono' })), wgField('Tunnel network', wgInput('subnetOctet', { type: 'number', value: 66, min: 0, max: 255, class: 'mono' }), '10.<this>.0.0/24')),
+      el('div', { class: 'row row-2' }, wgField('Name', wgInput('name', { value: 'Protected hub' })), wgField('Server', credSelect('credRef'), credHint())),
+      el('div', { class: 'row row-2' }, wgField('WireGuard port (UDP)', wgInput('listenPort', { type: 'number', value: 51820, class: 'mono' })), wgField('Tunnel network', wgInput('subnetOctet', { type: 'number', value: 66, min: 0, max: 255, class: 'mono' }), '10.<this>.0.0/24')),
       el(
         'div',
         { class: 'form-actions' },
@@ -1182,7 +1222,7 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const r = await wgRun(`Setting up hub ${v.host}`, 'POST', '/api/wg/hubs', v);
+      const r = await wgRun(`Setting up hub ${(credOf(v.credRef) || {}).host || ''}`, 'POST', '/api/wg/hubs', v);
       if (r && r.ok) {
         delete wgForms.hub;
         wgOpen = null;
@@ -1201,8 +1241,7 @@
       'form',
       { class: 'inline-form', novalidate: true },
       el('h3', {}, `Connect a node to ${hub.name}`),
-      el('div', { class: 'row row-3' }, wgField('Node name', wgInput('name', { placeholder: 'adv1' })), wgField('Node IP address', wgInput('host', { class: 'mono', placeholder: '203.0.113.10' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' }))),
-      el('div', { class: 'row row-2' }, wgField('Root password', wgPwInput('password')), el('div')),
+      el('div', { class: 'row row-2' }, wgField('Node name', wgInput('name', { placeholder: 'adv1' })), wgField('Server', credSelect('credRef'), credHint())),
       el('div', { class: 'card-title', style: 'margin:6px 0 10px;font-size:14px' }, 'Public access through the hub'),
       el(
         'div',
@@ -1222,8 +1261,9 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const body = { hubId: hub.id, name: v.name, host: v.host, sshPort: v.sshPort, password: v.password, forwards: editor.read() };
-      const r = await wgRun(`Connecting ${v.host} to ${hub.name}`, 'POST', '/api/wg/nodes', body);
+      const sv = credOf(v.credRef) || {};
+      const body = { hubId: hub.id, name: v.name || sv.name, credRef: v.credRef, forwards: editor.read() };
+      const r = await wgRun(`Connecting ${sv.host || 'node'} to ${hub.name}`, 'POST', '/api/wg/nodes', body);
       if (r && r.ok) {
         delete wgForms[`node:${hub.id}`];
         wgOpen = null;
@@ -1454,6 +1494,7 @@
 
   async function showGateways() {
     $('#view-gateway').hidden = false;
+    await loadCreds(true);
     try {
       wgHubs = await api('GET', '/api/wg/hubs'); // hubs can be picked as the gateway server
     } catch {
@@ -1495,23 +1536,8 @@
 
   // ---- add gateway ----
   function gatewayForm() {
-    const hubs = wgHubs.length ? wgHubs : [];
-    const source = el(
-      'select',
-      { name: 'source' },
-      hubs.map((h) => el('option', { value: h.id }, `${h.name} — ${h.publicIp || h.host} (tunnel hub, no password needed)`)),
-      el('option', { value: '' }, 'Another VPS (root password)')
-    );
-    const credsRow = el(
-      'div',
-      { class: 'row row-3' },
-      wgField('IP address', wgInput('host', { class: 'mono', placeholder: '2.27.157.201' })),
-      wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' })),
-      wgField('Root password', wgPwInput('password'))
-    );
-    const syncSource = () => (credsRow.hidden = Boolean(source.value));
-    source.addEventListener('change', syncSource);
-    syncSource();
+    const source = credSelect('source');
+    const credsRow = el('p', { class: 'muted small' }, credHint('Pick the protected VPS.'));
     const f = el(
       'form',
       { class: 'card glass hub', novalidate: true },
@@ -1543,8 +1569,10 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       const v = wgFormValues(f);
-      const body = v.source ? { name: v.name, hubId: v.source, listenPort: v.listenPort } : { name: v.name, host: v.host, sshPort: v.sshPort, password: v.password, listenPort: v.listenPort };
-      const r = await wgRun(`Adding gateway ${v.source ? source.selectedOptions[0].textContent.split(' — ')[0] : v.host}`, 'POST', '/api/dg/gateways', body);
+      if (!v.source) return markErrors(f, { source: 'Pick the protected VPS (add it on the Credentials page first)' });
+      // a tunnel hub keeps its hub link; anything else uses the saved login
+      const body = v.source.startsWith('hub:') ? { name: v.name, hubId: v.source.slice(4), listenPort: v.listenPort } : { name: v.name, credRef: v.source, listenPort: v.listenPort };
+      const r = await wgRun(`Adding gateway ${(credOf(v.source) || {}).host || ''}`, 'POST', '/api/dg/gateways', body);
       if (r && r.ok) {
         delete dgForms.add;
         dgOpen = null;
@@ -2437,6 +2465,196 @@
 
   // ---------------------------------------------------------------------------
   // ---------------------------------------------------------------------------
+  // Credentials: every login and key in one place
+  // ---------------------------------------------------------------------------
+  const CR = { forms: {} };
+  async function showCredentials() {
+    $('#view-credentials').hidden = false;
+    if (!CRED) $('#creds').replaceChildren(el('div', { class: 'card glass' }, el('p', { class: 'muted' }, 'Loading…')));
+    await loadCreds(true);
+    renderCredentials();
+  }
+  async function crRun(title, method, url, body) {
+    const r = await wgRun(title, method, url, body);
+    if (r && r.ok) {
+      CR.forms = {};
+      SH.data = null; // Protection reloads with the new logins
+      await loadCreds(true);
+      renderCredentials();
+    }
+    return r;
+  }
+  const SOURCE = { credentials: 'added here', 'tunnel hub': 'from a tunnel hub', 'tunnel node': 'from a tunnel node', gateway: 'from DreamGate', protection: 'from Protection' };
+
+  function crAddForm() {
+    const f = el(
+      'form',
+      { class: 'card glass', novalidate: true },
+      el('div', { class: 'card-title' }, 'Add a server'),
+      el('p', { class: 'muted small' }, 'The root password is used once to install the control panel’s SSH key, then forgotten. The panel also looks at what runs there (Pterodactyl panel, Wings, DreamGate, WireGuard).'),
+      el('div', { class: 'row row-4' }, wgField('Name', wgInput('name', { placeholder: 'mt1' })), wgField('IP address', wgInput('host', { class: 'mono', placeholder: '2.27.157.201' })), wgField('SSH port', wgInput('sshPort', { type: 'number', value: 22, class: 'mono' })), wgField('Root password', wgPwInput('password'))),
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Add server'))
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      const r = await crRun(`Adding ${v.host || 'server'}`, 'POST', '/api/credentials/servers', v);
+      if (r && !r.ok && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function crServers() {
+    const list = CRED.servers;
+    const found = (d) =>
+      d
+        ? [d.panel && 'Pterodactyl panel', d.wings && 'Wings', d.dreamgate && 'DreamGate', d.wireguard && 'WireGuard'].filter(Boolean).map((t) => el('span', { class: 'chip' }, t))
+        : [];
+    return el(
+      'div',
+      { class: 'card glass' },
+      el('div', { class: 'card-title' }, `Servers (SSH) · ${list.length}`),
+      list.length
+        ? el(
+            'table',
+            { class: 'nodes' },
+            el('thead', {}, el('tr', {}, el('th', {}, 'Server'), el('th', {}, 'Runs'), el('th', {}, 'Used by'), el('th', {}))),
+            el(
+              'tbody',
+              {},
+              list.map((x) =>
+                el(
+                  'tr',
+                  {},
+                  el('td', {}, el('div', { style: 'font-weight:600' }, x.name), el('div', { class: 'muted small mono' }, `root@${x.host}:${x.port}`), el('div', { class: 'muted small' }, SOURCE[x.source] || x.source)),
+                  el('td', {}, el('div', { class: 'chips', style: 'margin-top:0' }, found(x.detected)), x.detected && x.detected.os ? el('div', { class: 'muted small', style: 'margin-top:4px' }, x.detected.os) : null),
+                  el('td', { class: 'small' }, x.usedBy.length ? x.usedBy.map((u) => el('div', {}, u)) : el('span', { class: 'muted' }, 'nothing yet')),
+                  el(
+                    'td',
+                    { class: 'actions' },
+                    el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => crRun(`Testing ${x.name}`, 'POST', '/api/credentials/servers/test', { ref: x.ref }) }, 'Test'),
+                    x.source === 'credentials'
+                      ? el('button', { class: 'btn btn-danger btn-sm', type: 'button', onclick: () => confirm(`Forget ${x.name} (${x.host})?\n\nThe control panel’s key is removed from the server.`) && crRun(`Removing ${x.name}`, 'DELETE', `/api/credentials/servers?ref=${encodeURIComponent(x.ref)}`) }, 'Remove')
+                      : null
+                  )
+                )
+              )
+            )
+          )
+        : el('p', { class: 'muted' }, 'No servers yet. Add your gateways, nodes and the panel machine below.')
+    );
+  }
+
+  function crPtero() {
+    const st = CRED.pterodactyl || {};
+    const f = el(
+      'form',
+      { class: 'card glass', novalidate: true },
+      el('div', { class: 'card-title' }, 'Pterodactyl'),
+      el('p', { class: 'muted small' }, 'Used by Protection to read nodes, servers and allocations (Application key) and to read and fix server config files (Client key of a root admin). Keys are stored encrypted; only the last 4 characters are shown.'),
+      el(
+        'div',
+        { class: 'row row-3' },
+        wgField('Panel address', wgInput('pteroUrl', { value: st.pteroUrl || 'https://panel.dreamnodes.cloud' })),
+        wgField('Application API key', wgPwInput('appKey'), st.appKey ? `Saved (${st.appKey}). Empty = keep it.` : 'Admin → Application API → Create (Read & Write on Nodes, Allocations, Servers).'),
+        wgField('Client API key (root admin)', wgPwInput('clientKey'), st.clientKey ? `Saved (${st.clientKey}). Empty = keep it.` : 'Account → API Credentials, on a root admin account.')
+      ),
+      CRED.pterodactylError ? el('div', { class: 'note sh-warn' }, CRED.pterodactylError) : null,
+      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, st.appKey ? 'Save & test' : 'Connect'), st.checkedAt ? el('span', { class: 'muted small' }, `Last checked ${new Date(st.checkedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`) : null)
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await crRun('Connecting to Pterodactyl', 'PUT', '/api/shield/connection', wgFormValues(f));
+      if (r && !r.ok && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function crAssign() {
+    const st = CRED.pterodactyl || {};
+    const panelRef = st.panelSsh && st.panelSsh.ref;
+    const suggestPanel = !panelRef && CRED.servers.find((x) => x.detected && x.detected.panel);
+    const panelSel = credSelect('panelRef', panelRef || (suggestPanel ? suggestPanel.ref : ''));
+    const dir = wgInput('dir', { value: (st.panelSsh && st.panelSsh.dir) || '/var/www/pterodactyl', class: 'mono' });
+    const savePanel = el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => crRun('Setting the panel server', 'PUT', '/api/credentials/panel', { ref: panelSel.value || null, dir: dir.value }) }, 'Save');
+    const nodeRows = (CRED.nodes || []).map((n) => {
+      const cur = n.login && n.login.ref;
+      const guess = !cur && CRED.servers.find((x) => x.detected && x.detected.wings && n.address && (x.host === n.address || (x.detected.ips || []).includes(n.address)));
+      const sel = credSelect(`node:${n.id}`, cur || (guess ? guess.ref : ''));
+      return el(
+        'tr',
+        {},
+        el('td', {}, el('div', { style: 'font-weight:600' }, n.name), el('div', { class: 'muted small mono' }, n.fqdn || ''), n.login && n.login.legacy ? el('div', { class: 'small', style: 'color:#fcd34d' }, `Uses an older login for ${n.login.host}: pick it from the list to move it here.`) : null),
+        el('td', {}, sel, guess ? el('div', { class: 'muted small' }, 'Suggested: runs Wings on this node’s address') : null),
+        el('td', { class: 'actions' }, el('button', { class: 'btn btn-outline btn-sm', type: 'button', onclick: () => crRun(`Linking a login to ${n.name}`, 'PUT', `/api/credentials/nodes/${n.id}`, { ref: sel.value || null, name: n.name }) }, 'Save'))
+      );
+    });
+    return el(
+      'div',
+      { class: 'card glass' },
+      el('div', { class: 'card-title' }, 'Which server is what'),
+      el('p', { class: 'muted small' }, 'Protection uses these logins: the panel server to set the addresses customers see (IP aliases), and each node’s login for its firewall lock.'),
+      el(
+        'div',
+        { class: 'row row-3', style: 'align-items:end' },
+        wgField('Pterodactyl panel runs on', panelSel, suggestPanel ? `Suggested: ${suggestPanel.name} has the panel installed.` : panelRef ? null : 'Not set: IP aliases can’t be switched.'),
+        wgField('Panel folder', dir),
+        el('div', { class: 'form-actions', style: 'margin:0 0 18px' }, savePanel)
+      ),
+      (CRED.nodes || []).length
+        ? el('table', { class: 'nodes compact' }, el('thead', {}, el('tr', {}, el('th', {}, 'Pterodactyl node'), el('th', {}, 'Login'), el('th', {}))), el('tbody', {}, nodeRows))
+        : el('p', { class: 'muted small' }, st.appKey ? 'No Pterodactyl nodes found.' : 'Connect Pterodactyl above to list its nodes.')
+    );
+  }
+
+  function crCloudflare() {
+    const cf = CRED.cloudflare;
+    const f = el(
+      'form',
+      { class: 'card glass', novalidate: true },
+      el('div', { class: 'card-title' }, 'Cloudflare'),
+      el('p', { class: 'muted small' }, 'Used by the Panel + Wings installer to create DNS records. Token permissions: Zone → Zone → Read and Zone → DNS → Edit.'),
+      el('div', { class: 'row row-2' }, wgField('API token', wgPwInput('token'), cf ? `Saved (${cf.token}). Paste a new one to replace it.` : 'Cloudflare → My Profile → API Tokens → Create Token.'), el('div')),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, cf ? 'Replace & test' : 'Save & test'),
+        cf ? el('button', { class: 'btn btn-danger', type: 'button', onclick: () => confirm('Remove the Cloudflare token?') && crRun('Removing the Cloudflare token', 'PUT', '/api/credentials/cloudflare', { remove: true }) }, 'Remove') : null
+      )
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const r = await crRun('Saving the Cloudflare token', 'PUT', '/api/credentials/cloudflare', wgFormValues(f));
+      if (r && !r.ok && r.fields) markErrors(f, r.fields);
+    });
+    return f;
+  }
+
+  function renderCredentials() {
+    const root = $('#creds');
+    if (!root || !CRED) return;
+    if (!CR.forms.add) CR.forms.add = crAddForm();
+    if (!CR.forms.ptero) CR.forms.ptero = crPtero();
+    if (!CR.forms.cf) CR.forms.cf = crCloudflare();
+    root.replaceChildren(
+      crServers(),
+      CR.forms.add,
+      CR.forms.ptero,
+      crAssign(),
+      CR.forms.cf,
+      el(
+        'div',
+        { class: 'card glass' },
+        el('div', { class: 'card-title' }, 'Other logins'),
+        el('div', { class: 'small', style: 'line-height:1.9' },
+          el('div', {}, el('b', {}, 'This control panel: '), 'the owner password is the ADMIN_PASSWORD setting on Vercel.'),
+          el('div', {}, el('b', {}, 'Finance login for your partner: '), 'set in ', el('a', { href: '#/finance' }, 'Finance'), ' → settings.')
+        )
+      )
+    );
+  }
+
+  // ---------------------------------------------------------------------------
   // Protection: one-click DDoS protection for Pterodactyl nodes and servers
   // ---------------------------------------------------------------------------
   const SH = { data: null, tab: null, open: null, forms: {}, checks: {}, q: '', nodeFilter: '', statusFilter: '', bulk: null, error: null, byOwner: true, nets: {}, det: {} };
@@ -2651,13 +2869,13 @@
         shToggle('udp', p.udp !== false, 'Forward UDP', 'Bedrock (Geyser) and Simple Voice Chat.'),
         shToggle('bedrockRealIp', Boolean(p.bedrockRealIp), 'Bedrock real player IP', 'Every Geyser in the range must trust the shield. Usually better per server.'),
         shToggle('anyTcp', p.anyTcp !== false, 'Any TCP too', 'Web maps, Votifier and plugin ports pass through as plain TCP.'),
-        shToggle('firewall', Boolean(p.firewall), 'Lock the node’s firewall', p.ssh ? `Only the gateway (and private networks) can reach the range. Logged in as root@${p.ssh.host}.` : 'Blocks direct attacks on the node. Add the node’s SSH login first (button below).')
+        shToggle('firewall', Boolean(p.firewall), 'Lock the node’s firewall', p.ssh ? 'Only the gateway (and private networks) can reach the range. Uses the login linked on the Credentials page.' : 'Blocks direct attacks on the node. Link a login for this node on the Credentials page first.')
       ),
       el(
         'div',
         { class: 'form-actions' },
         el('button', { class: 'btn btn-primary', type: 'submit' }, p.protected ? 'Apply changes' : 'Protect node'),
-        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = `ssh:${n.id}`; renderProtection(); } }, p.ssh ? 'Change SSH login' : 'Add SSH login'),
+        el('a', { class: 'btn btn-ghost', href: '#/credentials' }, p.ssh ? 'Change node login' : 'Link a node login'),
         el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = null; delete SH.forms[`node:${n.id}`]; renderProtection(); } }, 'Cancel')
       )
     );
@@ -2684,33 +2902,6 @@
     f.addEventListener('submit', async (e) => {
       e.preventDefault();
       await shRun(`Saving the address of ${n.name}`, 'PUT', `/api/shield/nodes/${n.id}/address`, wgFormValues(f));
-    });
-    return f;
-  }
-
-  function sshForm(n) {
-    const f = el(
-      'form',
-      { class: 'inline-form sh-open', novalidate: true },
-      el('h3', {}, `SSH login for ${n.name}`),
-      el('p', { class: 'muted small' }, 'Used only for the firewall lock. The password is used once to install a key and is not stored.'),
-      el(
-        'div',
-        { class: 'row row-3' },
-        wgField('Node IP', wgInput('host', { value: (n.profile && n.profile.address) || '', placeholder: '34.131.69.55' })),
-        wgField('SSH port', wgInput('sshPort', { value: '22', inputmode: 'numeric' })),
-        wgField('Root password', wgPwInput('password'))
-      ),
-      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, 'Save login'), el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => { SH.open = `node:${n.id}`; renderProtection(); } }, 'Back'))
-    );
-    f.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const r = await wgRun(`SSH login for ${n.name}`, 'POST', `/api/shield/nodes/${n.id}/ssh`, wgFormValues(f));
-      if (r && r.ok) {
-        SH.open = `node:${n.id}`;
-        delete SH.forms[`node:${n.id}`];
-        await loadProtection();
-      } else if (r && r.fields) markErrors(f, r.fields);
     });
     return f;
   }
@@ -2800,9 +2991,6 @@
       );
       if (SH.open === `node:${n.id}`) {
         if (!SH.forms[SH.open]) SH.forms[SH.open] = nodeForm(n);
-        rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '5' }, SH.forms[SH.open])));
-      } else if (SH.open === `ssh:${n.id}`) {
-        if (!SH.forms[SH.open]) SH.forms[SH.open] = sshForm(n);
         rows.push(el('tr', { class: 'sh-formrow' }, el('td', { colspan: '5' }, SH.forms[SH.open])));
       } else if (SH.open === `addr:${n.id}`) {
         if (!SH.forms[SH.open]) SH.forms[SH.open] = addrForm(n);
@@ -3375,69 +3563,6 @@
     ];
   }
 
-  // ---- connections ----
-  function connForm() {
-    const s = SH.data.settings;
-    const f = el(
-      'form',
-      { class: 'card glass sh-open', novalidate: true },
-      el('div', { class: 'card-title' }, 'Pterodactyl panel'),
-      el('p', { class: 'muted small' }, 'Protection reads your nodes, servers and allocations from the panel. Keys are stored encrypted and only the last 4 characters are ever shown.'),
-      el(
-        'div',
-        { class: 'row row-3' },
-        wgField('Panel address', wgInput('pteroUrl', { value: s.pteroUrl || 'https://panel.dreamnodes.cloud' })),
-        wgField('Application API key', wgPwInput('appKey'), s.appKey ? `Saved (${s.appKey}). Leave empty to keep it.` : 'Admin → Application API → Create. Read & Write on Nodes, Allocations, Servers.'),
-        wgField('Client API key (root admin)', wgPwInput('clientKey'), s.clientKey ? `Saved (${s.clientKey}). Leave empty to keep it.` : 'Account → API Credentials, on a root admin. Needed to check and fix server configs.')
-      ),
-      el('div', { class: 'form-actions' }, el('button', { class: 'btn btn-primary', type: 'submit' }, s.appKey ? 'Save & test' : 'Connect'), s.checkedAt ? el('span', { class: 'muted small' }, `Last checked ${new Date(s.checkedAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}`) : null)
-    );
-    f.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const r = await wgRun('Connecting to Pterodactyl', 'PUT', '/api/shield/connection', wgFormValues(f));
-      if (r && r.ok) {
-        SH.forms = {};
-        SH.tab = 'overview';
-        await loadProtection();
-      } else if (r && r.fields) markErrors(f, r.fields);
-    });
-    return f;
-  }
-
-  function panelSshForm() {
-    const s = SH.data.settings;
-    const f = el(
-      'form',
-      { class: 'card glass sh-open', novalidate: true },
-      el('div', { class: 'card-title' }, 'Panel server (for IP aliases)'),
-      el('p', { class: 'muted small' }, 'Pterodactyl’s API can’t change an allocation’s IP alias, so Protection sets it directly on the machine running the panel. With this, customers see the gateway’s address instead of the node’s real IP. The root password is used once to install a key.'),
-      s.panelSsh ? el('p', {}, 'Connected: ', el('b', { class: 'mono' }, `root@${s.panelSsh.host}`), ` · ${s.panelSsh.dir}`) : null,
-      el(
-        'div',
-        { class: 'row row-4' },
-        wgField('Server IP', wgInput('host', { value: s.panelSsh ? s.panelSsh.host : '' })),
-        wgField('SSH port', wgInput('sshPort', { value: s.panelSsh ? String(s.panelSsh.sshPort) : '22', inputmode: 'numeric' })),
-        wgField('Root password', wgPwInput('password')),
-        wgField('Panel folder', wgInput('dir', { value: s.panelSsh ? s.panelSsh.dir : '/var/www/pterodactyl' }))
-      ),
-      el(
-        'div',
-        { class: 'form-actions' },
-        el('button', { class: 'btn btn-primary', type: 'submit' }, s.panelSsh ? 'Change' : 'Connect'),
-        s.panelSsh ? el('button', { class: 'btn btn-danger', type: 'button', onclick: () => confirm('Remove the panel server login? IP aliases stop being set automatically.') && shRun('Removing panel server login', 'DELETE', '/api/shield/panel-ssh') }, 'Remove') : null
-      )
-    );
-    f.addEventListener('submit', async (e) => {
-      e.preventDefault();
-      const r = await wgRun('Connecting to the panel server', 'POST', '/api/shield/panel-ssh', wgFormValues(f));
-      if (r && r.ok) {
-        SH.forms = {};
-        await loadProtection();
-      } else if (r && r.fields) markErrors(f, r.fields);
-    });
-    return f;
-  }
-
   function aliasForm() {
     const d = SH.data;
     const st = d.settings;
@@ -3446,7 +3571,7 @@
       { class: 'card glass sh-open', novalidate: true },
       el('div', { class: 'card-title' }, 'Addresses shown to customers'),
       el('p', { class: 'muted small' }, 'Pterodactyl shows each allocation’s IP alias as the server address. With this on, a port that a gateway protects is shown as that gateway’s name, and a port that isn’t protected is shown as its node’s normal address. It switches by itself whenever you protect, move or unprotect something.'),
-      !st.panelSsh ? el('div', { class: 'note sh-warn' }, 'Needs the Panel server login below: Pterodactyl’s API can’t change IP aliases, so the panel sets them on that machine.') : null,
+      !st.panelSsh ? el('div', { class: 'note sh-warn' }, 'Needs the panel server: on the ', el('a', { href: '#/credentials' }, 'Credentials page'), ', pick which saved server runs the Pterodactyl panel. Pterodactyl’s API can’t change IP aliases, so the panel sets them on that machine.') : null,
       shToggle('auto', st.autoAlias !== false, 'Switch IP aliases automatically', 'Protected → the gateway’s name. Not protected → the node’s address.'),
       el('div', { class: 'card-title', style: 'margin-top:14px;font-size:13px' }, 'Protected: shown as the gateway’s name'),
       el(
@@ -3498,19 +3623,31 @@
   }
 
   function shConnections() {
-    if (!SH.forms.conn) SH.forms.conn = connForm();
-    const out = [SH.forms.conn];
+    const st = SH.data.settings;
+    const out = [
+      el(
+        'div',
+        { class: 'card glass' },
+        el('div', { class: 'card-title' }, 'Logins and keys'),
+        el(
+          'div',
+          { class: 'sh-facts' },
+          el('div', {}, el('span', {}, 'Pterodactyl API'), el('b', {}, st.appKey ? `${st.pteroUrl} · app ${st.appKey}${st.clientKey ? ` · client ${st.clientKey}` : ' · no client key'}` : 'not connected')),
+          el('div', {}, el('span', {}, 'Panel server (IP aliases)'), el('b', {}, st.panelSsh ? st.panelSsh.host || 'set' : 'not set'))
+        ),
+        el('div', { class: 'form-actions' }, el('a', { class: 'btn btn-primary', href: '#/credentials' }, 'Open Credentials'))
+      ),
+    ];
     if (SH.data.connected) {
       if (!SH.forms.alias) SH.forms.alias = aliasForm();
       out.push(SH.forms.alias);
-      if (!SH.forms.panel) SH.forms.panel = panelSshForm();
-      out.push(SH.forms.panel);
     } else {
       out.unshift(
         el(
           'div',
           { class: 'card glass' },
           el('div', { class: 'card-title' }, 'How Protection works'),
+          el('p', { class: 'muted small' }, 'Start by connecting Pterodactyl on the ', el('a', { href: '#/credentials' }, 'Credentials page'), '.'),
           el(
             'ol',
             { class: 'sh-howto' },

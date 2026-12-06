@@ -72,6 +72,11 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/><path d="M9 7h7M9 11h5"/></svg>
           Setup guide
         </a>
+        <div class="nav-label" style="margin-top:18px">Settings</div>
+        <a href="#/credentials" data-nav="credentials">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+          Credentials
+        </a>
         <div class="nav-label" style="margin-top:18px">Business</div>
         <a href="#/finance" data-nav="finance">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18"/><path d="m7 15 4-4 3 3 5-6"/></svg>
@@ -105,27 +110,9 @@
               <legend class="card-title"><span class="num">01</span> VPS access</legend>
               <div class="row row-3">
                 <label class="field span-2">
-                  <span>IP address</span>
-                  <input name="host" class="mono" placeholder="87.76.191.230" autocomplete="off" spellcheck="false" required />
-                </label>
-                <label class="field">
-                  <span>SSH port</span>
-                  <input name="sshPort" class="mono" type="number" min="1" max="65535" value="22" />
-                </label>
-              </div>
-              <div class="row row-3">
-                <label class="field">
-                  <span>Username</span>
-                  <input name="username" class="mono" value="root" autocomplete="off" spellcheck="false" />
-                </label>
-                <label class="field span-2">
-                  <span>Root password</span>
-                  <div class="input-wrap">
-                    <input name="password" type="password" autocomplete="new-password" required />
-                    <button type="button" class="icon-btn" data-toggle-pw aria-label="Show password">
-                      <svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
-                    </button>
-                  </div>
+                  <span>Server</span>
+                  <select name="credRef" id="deploy-server"></select>
+                  <small class="hint">From the <a href="#/credentials">Credentials page</a>. Add the fresh VPS there first: its root password is used once and never stored.</small>
                 </label>
               </div>
               <div class="test-row">
@@ -161,16 +148,7 @@
                   <small class="hint">Turns on automatically when you enter a domain. Certificates renew by themselves.</small>
                 </span>
               </label>
-              <label class="field" style="margin-top:14px">
-                <span>Cloudflare API token <em>optional — sets up DNS for you</em></span>
-                <div class="input-wrap">
-                  <input name="cfToken" class="mono" type="password" placeholder="Creates the A records automatically" autocomplete="off" spellcheck="false" />
-                  <button type="button" class="icon-btn" data-toggle-pw aria-label="Show token">
-                    <svg viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
-                  </button>
-                </div>
-                <small class="hint" id="dns-hint">Token needs <b>Zone → DNS → Edit</b> and <b>Zone → Zone → Read</b>. Without it, point an A record to the VPS yourself (DNS only, grey cloud) — the installer waits up to 5 minutes for it.</small>
-              </label>
+              <div class="note" id="cf-status" style="margin-top:14px"></div>
             </fieldset>
 
             <!-- PANEL & ADMIN -->
@@ -424,6 +402,26 @@
       </section>
 
       <!-- ============ DREAMGATE ============ -->
+      <!-- ============ CREDENTIALS ============ -->
+      <section id="view-credentials" class="view" hidden>
+        <header class="page-head">
+          <div>
+            <div class="eyebrow">Settings</div>
+            <h1>Credentials</h1>
+            <p class="muted">Every login and key the control panel uses, in one place. Add a server here once (its root password installs the panel’s SSH key and is not stored); every other page just picks it from a list.</p>
+          </div>
+        </header>
+        <div id="creds"></div>
+        <div class="card glass activity" hidden>
+          <div class="terminal-head">
+            <span class="dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="small act-title">Activity</span>
+            <button class="btn btn-ghost btn-sm act-close" type="button" style="margin-left:auto">Close</button>
+          </div>
+          <div class="terminal mono act-log" style="height:auto;max-height:340px"></div>
+        </div>
+      </section>
+
       <!-- ============ PROTECTION ============ -->
       <section id="view-protection" class="view" hidden>
         <header class="page-head">
