@@ -16,6 +16,7 @@ const dg = require('./lib/dreamgate');
 const guide = require('./lib/guide');
 const finance = require('./lib/finance');
 const shield = require('./lib/shield');
+const auto = require('./lib/auto');
 const vault = require('./lib/vault');
 const box = require('./lib/secretbox');
 
@@ -177,6 +178,20 @@ app.post('/api/logout', (_req, res) => {
   res.setHeader('Set-Cookie', 'dn_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0');
   res.json({ ok: true });
 });
+
+// Auto-protect: called every 2 minutes by the timer on the gateway, with its own token (no session).
+app.post(
+  '/api/auto/tick',
+  wrap(async (req, res) => {
+    const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    try {
+      const r = await auto.tick(store, token);
+      res.status(r.status).json(r.body || { error: 'forbidden' });
+    } catch (e) {
+      res.status(e instanceof wg.UserError ? 400 : 500).json({ ok: false, error: e.message });
+    }
+  })
+);
 
 // Everything below needs a session.
 app.use(
@@ -474,6 +489,8 @@ app.get(
     }
   })
 );
+app.put('/api/shield/auto', wgAction((req, log) => auto.saveSettings(store, req.body || {}, log, { siteUrl: publicBaseUrl(req) })));
+app.post('/api/shield/auto/run', wgAction((req, log) => auto.run(store, log, { dryRun: Boolean((req.body || {}).dryRun), force: true })));
 app.put('/api/shield/connection', wgAction((req, log) => shield.saveConnection(store, req.body || {}, log)));
 app.post('/api/shield/panel-ssh', wgAction((req, log) => shield.savePanelSsh(store, req.body || {}, log)));
 app.delete('/api/shield/panel-ssh', wgAction((_req, log) => shield.removePanelSsh(store, log)));
