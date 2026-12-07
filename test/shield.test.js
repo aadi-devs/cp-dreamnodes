@@ -437,6 +437,55 @@ const fake = http.createServer((req, res) => {
   ok('server shown to customers with the node’s own IP is bypassed, not protected', adv.status === 'bypassed' && /103\.1\.1\.1/.test(adv.why) && ov.aliasDrift === 2);
   ok('activity log records each action', ov.log.length >= 8);
 
+  // ================= auto-protect =================
+  const auto = require('../lib/auto');
+  servers.find((x) => x.id === 5).allocations.forEach((a) => (a.alias = 'aegis2.dreamnodes.cloud'));
+  // the range route made by hand on the DreamGate page again, node 1 not managed
+  gwRoutes.gwA.push({ name: 'Hosting range', port: '25500-40000', backend: '34.131.69.55', proxyProtocol: true, mode: 'any', udp: true });
+  await store.kvDelete('sh_cache', 'live');
+  let st1 = await store.kvGet('sh_meta', 'settings');
+  await store.kvPut('sh_meta', 'settings', { ...st1, auto: { enabled: true, gatewayId: 'gwA', tokenHash: require('crypto').createHash('sha256').update('tick-token').digest('hex') } });
+  const gwBefore = JSON.stringify(gwRoutes);
+  const dry = await auto.run(store, () => {}, { dryRun: true });
+  ok('auto preview: adopts the hand-made range and protects the odd-port server', dry.actions.some((x) => x.kind === 'adopt' && x.target === 'Google Node') && dry.actions.some((x) => x.kind === 'protect' && x.target === 'Odd port'));
+  ok('auto preview changes nothing on the gateways', JSON.stringify(gwRoutes) === gwBefore && !(await store.kvGet('sh_nodes', '1')).protected);
+  power.length = 0;
+  let ar = await auto.run(store, () => {});
+  ok('auto: node adopted, nothing changed on its range route', (await store.kvGet('sh_nodes', '1')).protected && routeOn('gwA', '25500-40000').proxyProtocol === true);
+  ok('auto: server outside the range got its own route on the auto gateway', routeOn('gwA', 45000) && routeOn('gwA', 45000).backend === '34.131.69.55');
+  ok('auto: every server on the node is shown as aegis', [1, 2, 3, 4, 6, 7].every((id) => alias(id) === 'aegis.dreamnodes.cloud'));
+  ok('auto: the run is recorded', (await store.kvGet('sh_meta', 'settings')).auto.lastRun.ok && !(await store.kvGet('sh_meta', 'settings')).auto.runningSince);
+
+  // a customer creates a new Paper server and starts it once (proxy-protocol still false)
+  files.srv8 = { '/': ['config/', 'server.properties'], '/config': ['paper-global.yml'], '/config/paper-global.yml': PAPER_GLOBAL, '/server.properties': 'online-mode=true\n' };
+  servers.push({ id: 8, identifier: 'srv8', name: 'New SMP', node: 1, user: 3, allocations: [{ id: 108, ip: '0.0.0.0', port: 25700 }] });
+  // and a vanilla server (can't read PROXY protocol)
+  files.srv9 = { '/': ['server.properties', 'server.jar'], '/server.properties': 'online-mode=true\n' };
+  servers.push({ id: 9, identifier: 'srv9', name: 'Vanilla', node: 1, user: 3, allocations: [{ id: 109, ip: '0.0.0.0', port: 25710 }] });
+  // and a server on node 2 whose port another node already uses on the auto gateway
+  servers.push({ id: 10, identifier: 'srv10', name: 'Clash', node: 2, user: 3, allocations: [{ id: 203, ip: '103.1.1.1', port: 45000 }] });
+  power.length = 0;
+  ar = await auto.run(store, () => {});
+  ar = await auto.run(store, () => {}, { force: true }); // checks are capped per run
+  ok('auto: new Paper server shown as aegis', alias(8) === 'aegis.dreamnodes.cloud');
+  ok('auto: its proxy-protocol switched on and it was restarted', /proxy-protocol: true/.test(files.srv8['/config/paper-global.yml']) && power.includes('srv8:restart'));
+  ok('auto: vanilla server gets an exact route with real IP off (players can join)', routeOn('gwA', 25710) && routeOn('gwA', 25710).proxyProtocol === false);
+  ok('auto: a port clash is reported, not forced', !gwRoutes.gwA.some((r) => r.port === 45000 && r.backend === '103.1.1.1') && routeOn('gwA', 45000).backend === '34.131.69.55' && ar.actions.concat((await store.kvGet('sh_meta', 'settings')).auto.lastRun.actions).some((x) => x.kind === 'warn' && x.target === 'Clash'));
+  ok('auto: a backend behind a customer’s own Velocity is left for a human', !/proxy-protocol: true/.test(files.srv7['/config/paper-global.yml']));
+  power.length = 0;
+  const routesNow = JSON.stringify(gwRoutes);
+  ar = await auto.run(store, () => {}, { force: true });
+  ok('auto: running again changes nothing and restarts nothing', JSON.stringify(gwRoutes) === routesNow && power.length === 0 && !ar.actions.some((x) => x.done && x.kind !== 'warn'));
+
+  // the gateway's timer
+  ok('tick: wrong token refused', (await auto.tick(store, 'nope')).status === 401);
+  const tk = await auto.tick(store, 'tick-token');
+  ok('tick: right token runs', tk.status === 200 && tk.body.ok);
+  st1 = await store.kvGet('sh_meta', 'settings');
+  await store.kvPut('sh_meta', 'settings', { ...st1, auto: { ...st1.auto, enabled: false } });
+  ok('tick: does nothing while auto-protect is off', (await auto.tick(store, 'tick-token')).body.skipped === 'off');
+  ok('timer script calls the panel with the token', /Authorization: Bearer abc/.test(auto.timerScript('https://cp.example.com/api/auto/tick', 'abc')));
+
   fake.close();
   console.log(`\nAll ${n} protection checks passed.`);
 })().catch((e) => {

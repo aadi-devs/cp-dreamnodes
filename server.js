@@ -16,6 +16,7 @@ const dg = require('./lib/dreamgate');
 const guide = require('./lib/guide');
 const finance = require('./lib/finance');
 const shield = require('./lib/shield');
+const auto = require('./lib/auto');
 const vault = require('./lib/vault');
 const box = require('./lib/secretbox');
 
@@ -178,6 +179,20 @@ app.post('/api/logout', (_req, res) => {
   res.json({ ok: true });
 });
 
+// Auto-protect: called every 2 minutes by the timer on the gateway, with its own token (no session).
+app.post(
+  '/api/auto/tick',
+  wrap(async (req, res) => {
+    const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
+    try {
+      const r = await auto.tick(store, token);
+      res.status(r.status).json(r.body || { error: 'forbidden' });
+    } catch (e) {
+      res.status(e instanceof wg.UserError ? 400 : 500).json({ ok: false, error: e.message });
+    }
+  })
+);
+
 // Everything below needs a session.
 app.use(
   '/api',
@@ -226,7 +241,14 @@ app.post('/api/finance/entries/:id/restore', finRoute((req) => finance.deleteEnt
 app.put('/api/finance/settings', finRoute((req) => finance.updateSettings(store, req.who, req.body || {})));
 
 // Owner-only setup guide (served behind the login, never as a public file)
-app.get('/api/guide', (_req, res) => res.json({ html: guide.html }));
+// Built from the real setup (panel nodes, gateways, routes); placeholders if they can't be read.
+app.get(
+  '/api/guide',
+  wrap(async (_req, res) => {
+    const ov = await shield.overview(store).catch((e) => ({ connected: false, error: e.message, gateways: [], nodes: [] }));
+    res.json({ html: guide.render(ov) });
+  })
+);
 
 app.post(
   '/api/test-connection',
@@ -467,6 +489,8 @@ app.get(
     }
   })
 );
+app.put('/api/shield/auto', wgAction((req, log) => auto.saveSettings(store, req.body || {}, log, { siteUrl: publicBaseUrl(req) })));
+app.post('/api/shield/auto/run', wgAction((req, log) => auto.run(store, log, { dryRun: Boolean((req.body || {}).dryRun), force: true })));
 app.put('/api/shield/connection', wgAction((req, log) => shield.saveConnection(store, req.body || {}, log)));
 app.post('/api/shield/panel-ssh', wgAction((req, log) => shield.savePanelSsh(store, req.body || {}, log)));
 app.delete('/api/shield/panel-ssh', wgAction((_req, log) => shield.removePanelSsh(store, log)));

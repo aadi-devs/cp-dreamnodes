@@ -18,6 +18,15 @@ What it does:
 
 While it runs you see each step and the live installer output.
 
+**Auto-protect (Network → Protection → Overview).** Turn it on once and every server is kept behind DreamGate without clicks. A small timer on the gateway asks the panel every 2 minutes to run these steps:
+
+- **Adopt** a node whose port range is already routed by hand on the gateway.
+- **Protect** every server no route reaches yet, with exact-port routes to its node. A port that another node already uses on that gateway is reported, not forced.
+- **Show customers the gateway's name**, e.g. `aegis.dreamnodes.cloud`, through Pterodactyl IP aliases. Unused allocations in protected ranges get it too, so new servers start with the right address. This needs the panel server picked on the Credentials page.
+- **Fix configs** through the Client API: Paper `proxy-protocol`, Velocity `haproxy-protocol` and the Geyser whitelist. Vanilla, Fabric and plain Spigot servers get Java real IP off instead, so players can always join. A server is restarted only when players couldn't join it as it was. Backends behind a customer's own Velocity are listed for a human and never changed.
+
+**Preview** shows what a run would do without changing anything. **Run now** runs it at once. The last run's actions are shown on the card.
+
 **DreamGate (Network → DreamGate).** One protected VPS in front of all your Minecraft servers. DreamGate (in [`dreamgate/`](dreamgate/)) reads which domain, port and IP a player joined with, and forwards them to the right backend server with their real IP (PROXY protocol). From the page you can:
 
 - **Add a gateway:** pick an existing WireGuard tunnel hub (uses its stored key, so no password is needed) or enter a VPS IP and root password. DreamGate is installed if it's missing, or connected as it is if it's already there.
@@ -31,7 +40,7 @@ Everything goes over SSH. DreamGate's admin API stays bound to `127.0.0.1` on th
 
 In Cloudflare go to My Profile → API Tokens → Create Token → "Edit zone DNS" template, and allow it for your zone. The token needs **Zone → DNS → Edit** and **Zone → Zone → Read**. It is used once per install and never saved.
 
-**Feature 2: WireGuard tunnels.** Put your nodes behind your DDoS-protected VPS:
+**Feature 2: WireGuard tunnels (retired).** DreamNodes uses DreamGate only now. The Tunnels page shows in the menu only while a hub is left to remove; new hubs and nodes can no longer be added from the page. What it did:
 
 - **Hub (one click):** enter the protected VPS's IP and root password. It installs WireGuard (interface `dntun`, tunnel network `10.66.0.0/24`), turns on forwarding and lists the hub's public IPs.
 - **Connect node (one click):** enter a node's IP and root password and choose what it gets from the hub:

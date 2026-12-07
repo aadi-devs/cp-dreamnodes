@@ -60,9 +60,9 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>
           Protection
         </a>
-        <a href="#/tunnels" data-nav="tunnels">
+        <a href="#/tunnels" data-nav="tunnels" id="nav-tunnels" hidden>
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M8 12h8"/><path d="m13 9 3 3-3 3"/></svg>
-          WireGuard tunnels
+          WireGuard (remove)
         </a>
         <a href="#/gateway" data-nav="gateway">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 21V9l9-6 9 6v12"/><path d="M9 21v-6h6v6"/><path d="M3 13h4"/><path d="M17 13h4"/></svg>
@@ -354,10 +354,10 @@
         <header class="page-head">
           <div>
             <div class="eyebrow">Network</div>
-            <h1>WireGuard tunnels</h1>
-            <p class="muted">Put your nodes behind the DDoS-protected VPS. Players connect to the hub's IP; traffic goes through an encrypted tunnel to the node, and players' real IPs are kept.</p>
+            <h1>WireGuard tunnels (retired)</h1>
+            <p class="muted">DreamNodes now uses DreamGate only. Remove what is left here: removing a hub turns WireGuard off on that server. DreamGate keeps running, it has its own login. This page disappears from the menu once nothing is left.</p>
           </div>
-          <button class="btn btn-primary" id="add-hub-btn" type="button">Add hub</button>
+          <button class="btn btn-primary" id="add-hub-btn" type="button" hidden>Add hub</button>
         </header>
         <div id="tunnels"></div>
         <div class="card glass activity" id="wg-activity" hidden>

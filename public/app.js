@@ -150,7 +150,22 @@
     $('#login').hidden = true;
     $('#app').hidden = false;
     route();
-    if (ME.role !== 'partner') refreshBadge();
+    if (ME.role !== 'partner') {
+      refreshBadge();
+      showTunnelsNav();
+    }
+  }
+
+  // WireGuard is retired (DreamGate only): the Tunnels page stays in the menu only while
+  // something is left on it to remove.
+  async function showTunnelsNav() {
+    try {
+      const hubs = await api('GET', '/api/wg/hubs');
+      $('#nav-tunnels').hidden = !hubs.length;
+      return hubs;
+    } catch {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1074,7 +1089,11 @@
     } catch {
       return;
     }
-    if (!wgHubs.length && wgOpen === null) wgOpen = 'hub';
+    if (!wgHubs.length) {
+      $('#nav-tunnels').hidden = true;
+      location.hash = '#/gateway';
+      return;
+    }
     renderTunnels();
     for (const h of wgHubs) refreshHubStatus(h.id);
   }
@@ -1380,7 +1399,7 @@
           el(
             'div',
             { class: 'hub-actions' },
-            el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { wgOpen = `node:${hub.id}`; renderTunnels(); } }, '+ Connect node'),
+            null, // connecting new nodes is retired: DreamGate only
             el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { wgStatus[hub.id] = null; renderTunnels(); refreshHubStatus(hub.id); } }, 'Refresh'),
             el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => inspectHub(hub) }, 'Inspect'),
             el(
@@ -2900,7 +2919,71 @@
           )
         : el('p', { class: 'muted' }, 'Nothing yet.')
     );
-    return [stats, attCard, log];
+    return [stats, autoCard(), attCard, log];
+  }
+
+  // ---- auto-protect: every new server protected, shown as the gateway's name, config fixed ----
+  function autoCard() {
+    const d = SH.data;
+    const st = d.settings;
+    const a = st.auto || {};
+    const gwId = a.gatewayId || (d.gateways[0] && d.gateways[0].id) || '';
+    const gw = shGw(gwId);
+    const shown = (gw && gw.shownAs) || 'aegis.dreamnodes.cloud';
+    const last = a.lastRun;
+    const when = (t) => new Date(t).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' });
+    const f = el(
+      'form',
+      { class: 'card glass sh-open', novalidate: true },
+      el(
+        'div',
+        { class: 'card-title' },
+        'Auto-protect ',
+        el('span', { class: `pill ${a.enabled ? 'success' : ''}`, style: 'margin-left:8px' }, a.enabled ? 'On' : 'Off')
+      ),
+      el(
+        'p',
+        { class: 'muted small' },
+        'Every 2 minutes, without anyone clicking: new servers are put behind the gateway, customers see the gateway’s name instead of the node’s IP, and server configs are set to accept what the gateway sends (proxy-protocol, Velocity, Geyser). A server is only restarted when players can’t join it as it is. Anything that can’t be fixed safely is listed here for you.'
+      ),
+      !st.panelSsh ? el('div', { class: 'note sh-warn' }, 'To show customers the gateway’s name, pick the server that runs the Pterodactyl panel on the ', el('a', { href: '#/credentials' }, 'Credentials page'), '.') : null,
+      !st.clientKey ? el('div', { class: 'note sh-warn' }, 'Config fixes need a Client API key from a root admin (Connections tab).') : null,
+      el(
+        'div',
+        { class: 'row row-2' },
+        wgField('Gateway new servers go behind', el('select', { name: 'gatewayId' }, shGwOptions(gwId)), 'Its timer asks this panel to check every 2 minutes.'),
+        wgField('Customers see', wgInput('shownAs', { class: 'mono', value: shown, placeholder: 'aegis.dreamnodes.cloud' }), 'DNS A record → the gateway’s IP, grey cloud.')
+      ),
+      shToggle('fixConfigs', a.fixConfigs !== false, 'Fix server configs automatically', 'proxy-protocol / haproxy-protocol / Geyser whitelist. Vanilla and Fabric servers get real IP off instead, so players can always join.'),
+      el(
+        'div',
+        { class: 'form-actions' },
+        el('button', { class: 'btn btn-primary', type: 'submit' }, a.enabled ? 'Save' : 'Turn on'),
+        el('button', { class: 'btn btn-outline', type: 'button', onclick: () => shRun('Auto-protect: preview', 'POST', '/api/shield/auto/run', { dryRun: true }) }, 'Preview'),
+        el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => shRun('Auto-protect: running now', 'POST', '/api/shield/auto/run', {}) }, 'Run now'),
+        a.enabled ? el('button', { class: 'btn btn-ghost', type: 'button', onclick: () => shRun('Turning auto-protect off', 'PUT', '/api/shield/auto', { enabled: false, gatewayId: gwId }) }, 'Turn off') : null
+      ),
+      last
+        ? el(
+            'div',
+            { style: 'margin-top:14px' },
+            el('p', { class: last.ok ? 'muted small' : 'small sh-badtext' }, `Last run ${when(last.at)} (${Math.round((last.ms || 0) / 100) / 10}s): ${last.summary}`),
+            (last.actions || []).length
+              ? el(
+                  'table',
+                  { class: 'nodes compact' },
+                  el('tbody', {}, last.actions.slice(0, 12).map((x) => el('tr', {}, el('td', { class: x.kind === 'warn' ? 'sh-badtext small' : 'small' }, x.kind === 'warn' ? 'Needs you' : x.done ? 'Done' : 'Planned'), el('td', {}, el('b', {}, x.target)), el('td', { class: 'small' }, x.text))))
+                )
+              : null
+          )
+        : null
+    );
+    f.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const v = wgFormValues(f);
+      await shRun('Turning auto-protect on', 'PUT', '/api/shield/auto', { enabled: true, gatewayId: v.gatewayId, shownAs: v.shownAs, fixConfigs: v.fixConfigs });
+    });
+    return f;
   }
 
   // ---- nodes ----
@@ -3742,10 +3825,10 @@
 
   // Setup guide (owner only: the HTML comes from /api/guide, which needs the login)
   // ---------------------------------------------------------------------------
-  let guideLoaded = false;
+  // Rebuilt every time it opens: it shows the real nodes and gateways as they are now.
+  let guideSpy = null;
   async function showGuide() {
     $('#view-guide').hidden = false;
-    if (guideLoaded) return;
     let data;
     try {
       data = await api('GET', '/api/guide');
@@ -3770,15 +3853,15 @@
     });
     // highlight the section in view
     const secs = [...body.querySelectorAll('section')];
-    const spy = () => {
+    if (guideSpy) removeEventListener('scroll', guideSpy);
+    guideSpy = () => {
       if ($('#view-guide').hidden) return;
       let cur = 0;
       secs.forEach((s, i) => { if (s.getBoundingClientRect().top < innerHeight * 0.35) cur = i; });
       links.forEach((a, i) => a.classList.toggle('on', i === cur));
     };
-    addEventListener('scroll', spy, { passive: true });
-    spy();
-    guideLoaded = true;
+    addEventListener('scroll', guideSpy, { passive: true });
+    guideSpy();
   }
 
   $('#add-gateway-btn').addEventListener('click', async () => {
