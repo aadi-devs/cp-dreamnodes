@@ -226,7 +226,14 @@ app.post('/api/finance/entries/:id/restore', finRoute((req) => finance.deleteEnt
 app.put('/api/finance/settings', finRoute((req) => finance.updateSettings(store, req.who, req.body || {})));
 
 // Owner-only setup guide (served behind the login, never as a public file)
-app.get('/api/guide', (_req, res) => res.json({ html: guide.html }));
+// Built from the real setup (panel nodes, gateways, routes); placeholders if they can't be read.
+app.get(
+  '/api/guide',
+  wrap(async (_req, res) => {
+    const ov = await shield.overview(store).catch((e) => ({ connected: false, error: e.message, gateways: [], nodes: [] }));
+    res.json({ html: guide.render(ov) });
+  })
+);
 
 app.post(
   '/api/test-connection',

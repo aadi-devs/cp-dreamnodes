@@ -3742,10 +3742,10 @@
 
   // Setup guide (owner only: the HTML comes from /api/guide, which needs the login)
   // ---------------------------------------------------------------------------
-  let guideLoaded = false;
+  // Rebuilt every time it opens: it shows the real nodes and gateways as they are now.
+  let guideSpy = null;
   async function showGuide() {
     $('#view-guide').hidden = false;
-    if (guideLoaded) return;
     let data;
     try {
       data = await api('GET', '/api/guide');
@@ -3770,15 +3770,15 @@
     });
     // highlight the section in view
     const secs = [...body.querySelectorAll('section')];
-    const spy = () => {
+    if (guideSpy) removeEventListener('scroll', guideSpy);
+    guideSpy = () => {
       if ($('#view-guide').hidden) return;
       let cur = 0;
       secs.forEach((s, i) => { if (s.getBoundingClientRect().top < innerHeight * 0.35) cur = i; });
       links.forEach((a, i) => a.classList.toggle('on', i === cur));
     };
-    addEventListener('scroll', spy, { passive: true });
-    spy();
-    guideLoaded = true;
+    addEventListener('scroll', guideSpy, { passive: true });
+    guideSpy();
   }
 
   $('#add-gateway-btn').addEventListener('click', async () => {
