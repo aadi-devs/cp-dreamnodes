@@ -31,7 +31,7 @@ Everything goes over SSH. DreamGate's admin API stays bound to `127.0.0.1` on th
 
 In Cloudflare go to My Profile → API Tokens → Create Token → "Edit zone DNS" template, and allow it for your zone. The token needs **Zone → DNS → Edit** and **Zone → Zone → Read**. It is used once per install and never saved.
 
-**Feature 2: WireGuard tunnels.** Put your nodes behind your DDoS-protected VPS:
+**Feature 2: WireGuard tunnels (retired).** DreamNodes uses DreamGate only now. The Tunnels page shows in the menu only while a hub is left to remove; new hubs and nodes can no longer be added from the page. What it did:
 
 - **Hub (one click):** enter the protected VPS's IP and root password. It installs WireGuard (interface `dntun`, tunnel network `10.66.0.0/24`), turns on forwarding and lists the hub's public IPs.
 - **Connect node (one click):** enter a node's IP and root password and choose what it gets from the hub:

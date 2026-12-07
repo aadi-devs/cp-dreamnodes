@@ -150,7 +150,22 @@
     $('#login').hidden = true;
     $('#app').hidden = false;
     route();
-    if (ME.role !== 'partner') refreshBadge();
+    if (ME.role !== 'partner') {
+      refreshBadge();
+      showTunnelsNav();
+    }
+  }
+
+  // WireGuard is retired (DreamGate only): the Tunnels page stays in the menu only while
+  // something is left on it to remove.
+  async function showTunnelsNav() {
+    try {
+      const hubs = await api('GET', '/api/wg/hubs');
+      $('#nav-tunnels').hidden = !hubs.length;
+      return hubs;
+    } catch {
+      return null;
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -1074,7 +1089,11 @@
     } catch {
       return;
     }
-    if (!wgHubs.length && wgOpen === null) wgOpen = 'hub';
+    if (!wgHubs.length) {
+      $('#nav-tunnels').hidden = true;
+      location.hash = '#/gateway';
+      return;
+    }
     renderTunnels();
     for (const h of wgHubs) refreshHubStatus(h.id);
   }
@@ -1380,7 +1399,7 @@
           el(
             'div',
             { class: 'hub-actions' },
-            el('button', { class: 'btn btn-primary btn-sm', type: 'button', onclick: () => { wgOpen = `node:${hub.id}`; renderTunnels(); } }, '+ Connect node'),
+            null, // connecting new nodes is retired: DreamGate only
             el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => { wgStatus[hub.id] = null; renderTunnels(); refreshHubStatus(hub.id); } }, 'Refresh'),
             el('button', { class: 'btn btn-ghost btn-sm', type: 'button', onclick: () => inspectHub(hub) }, 'Inspect'),
             el(
